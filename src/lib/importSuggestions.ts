@@ -1,7 +1,7 @@
 import type { Category, Transaction, TransactionType } from "../app/context/FinanceContext";
 import { getInvoicePeriod, summarizeInvoice } from "./cards";
 import type { Card, InvoicePayment } from "./cards";
-import { guessPaymentMethod, isCardInvoicePayment, stripAccents } from "./importParsers";
+import { guessPaymentMethod, isCardInvoicePayment, isRefund, stripAccents } from "./importParsers";
 import type { PaymentMethod } from "./paymentMethods";
 import type { ParsedTransaction } from "./importParsers";
 
@@ -155,8 +155,9 @@ export function importFingerprints(parsed: ParsedTransaction[]): string[] {
 
 /**
  * Quais linhas do extrato já estão lançadas:
- * 1. pela impressão digital (import_refs) — exato, vale pra tudo o que já
- *    foi importado antes;
+ * 1. pela impressão digital (import_refs das transações, ou as linhas
+ *    tratadas sem virar transação — compra + estorno total) — exato, vale
+ *    pra tudo o que já foi importado antes;
  * 2. senão, pela regra de quem lançou à mão: mesmo tipo, mesmo valor (ao
  *    centavo) e mesma data — a da compra ou a do lançamento no banco. Só
  *    transações SEM import_refs entram aqui (as importadas já se sabe
@@ -164,8 +165,13 @@ export function importFingerprints(parsed: ParsedTransaction[]): string[] {
  *    linha: dois cafés de R$ 5 no mesmo dia, com um só lançado, deixam o
  *    segundo livre.
  */
-export function findDuplicates(parsed: ParsedTransaction[], existing: Transaction[], fingerprints = importFingerprints(parsed)): boolean[] {
-  const knownRefs = new Set(existing.flatMap((t) => t.import_refs ?? []));
+export function findDuplicates(
+  parsed: ParsedTransaction[],
+  existing: Transaction[],
+  fingerprints = importFingerprints(parsed),
+  handledRefs: ReadonlySet<string> = new Set(),
+): boolean[] {
+  const knownRefs = new Set([...existing.flatMap((t) => t.import_refs ?? []), ...handledRefs]);
   const pool = new Map<string, number>();
   const keyOf = (type: TransactionType, date: string, amount: number) => `${type}|${date}|${Math.round(amount * 100)}`;
   for (const t of existing) {
@@ -263,11 +269,15 @@ export interface ImportRow extends ParsedTransaction {
   paymentMethod: PaymentMethod | null;
   /** O texto do banco diz que é pagamento de fatura de cartão. */
   looksLikeInvoicePayment: boolean;
+  /** O texto do banco diz que é estorno/devolução de compra. */
+  looksLikeRefund: boolean;
   /** "invoicePayment" = abate a fatura do cartão; "reimbursement" = abate
-   * uma despesa (Pix do amigo pagando a parte dele). Nenhum dos dois vira
+   * uma despesa (Pix do amigo pagando a parte dele); "refund" = estorno de
+   * uma compra (abate, ou anula se for o valor todo). Nenhum vira
    * transação própria. */
-  kind: "transaction" | "invoicePayment" | "reimbursement";
+  kind: "transaction" | "invoicePayment" | "reimbursement" | "refund";
   invoiceTarget: InvoicePaymentTarget | null;
+  /** Despesa que esta linha abate (reembolso ou estorno). */
   reimbursementTarget: ReimbursementTarget | null;
   /** Bate com uma transação já gravada (ver findDuplicates). */
   duplicateTransaction: boolean;
@@ -291,6 +301,8 @@ export interface ImportContext {
   transactions: Transaction[];
   cards: Card[];
   invoicePayments: InvoicePayment[];
+  /** Linhas tratadas sem virar transação (tabela import_handled_refs). */
+  handledRefs?: ReadonlySet<string>;
   today: string;
 }
 
@@ -323,10 +335,10 @@ function tracksCreditPurchases(transactions: Transaction[], today: string): bool
  */
 export function buildImportRows(parsed: ParsedTransaction[], ctx: ImportContext): ImportRow[] {
   const fingerprints = importFingerprints(parsed);
-  const duplicates = findDuplicates(parsed, ctx.existing, fingerprints);
+  const duplicates = findDuplicates(parsed, ctx.existing, fingerprints, ctx.handledRefs);
   const creditTracked = tracksCreditPurchases(ctx.transactions, ctx.today);
 
-  return parsed.map((p, i) => {
+  const rows = parsed.map((p, i) => {
     const looksLikeInvoicePayment = p.type === "expense" && isCardInvoicePayment(p.rawText ?? p.description);
     const invoiceTarget = looksLikeInvoicePayment
       ? suggestInvoiceTarget(p.amount, p.date, ctx.cards, ctx.transactions, ctx.invoicePayments)
@@ -345,6 +357,7 @@ export function buildImportRows(parsed: ParsedTransaction[], ctx: ImportContext)
       categorySource: source,
       paymentMethod: p.paymentMethod !== undefined ? p.paymentMethod : guessPaymentMethod(p.description),
       looksLikeInvoicePayment,
+      looksLikeRefund: p.type === "income" && isRefund(p.rawText ?? p.description),
       kind: invoiceTarget ? "invoicePayment" : "transaction",
       invoiceTarget,
       reimbursementTarget: null,
@@ -355,6 +368,15 @@ export function buildImportRows(parsed: ParsedTransaction[], ctx: ImportContext)
     const doubleCounted = looksLikeInvoicePayment && !invoiceTarget && creditTracked;
     row.include = !isRowDuplicate(row, ctx.invoicePayments) && !row.isFuture && !doubleCounted;
     return row;
+  });
+
+  // Estornos: com as linhas prontas dá pra achar a compra original (pode
+  // estar neste extrato). Sem compra encontrada, a linha fica como receita
+  // e a prévia avisa — o usuário decide.
+  return rows.map((row) => {
+    if (!row.looksLikeRefund) return row;
+    const target = refundOptions(row, rows, ctx.transactions).find((o) => o.sameMerchant)?.target ?? null;
+    return target ? { ...row, kind: "refund" as const, reimbursementTarget: target } : row;
   });
 }
 
@@ -370,8 +392,9 @@ export function findNewDuplicates(
   freshExisting: Transaction[],
   previewPayments: InvoicePayment[],
   freshPayments: InvoicePayment[],
+  freshHandledRefs: ReadonlySet<string> = new Set(),
 ): string[] {
-  const freshTransactionDuplicates = findDuplicates(rows, freshExisting, rows.map((r) => r.fingerprint));
+  const freshTransactionDuplicates = findDuplicates(rows, freshExisting, rows.map((r) => r.fingerprint), freshHandledRefs);
   return rows.flatMap((row, i) => {
     if (!row.include) return [];
     const wasDuplicate = isRowDuplicate(row, previewPayments);
@@ -386,6 +409,8 @@ export interface ReimbursementOption {
   description: string;
   date: string;
   amount: number;
+  /** Mesmo estabelecimento da linha (pelo nome do banco). */
+  sameMerchant: boolean;
 }
 
 const REIMBURSEMENT_WINDOW_DAYS = 60;
@@ -398,14 +423,42 @@ const REIMBURSEMENT_WINDOW_DAYS = 60;
  * dividida ficam de fora (o valor de uma parte não é a compra).
  */
 export function reimbursementOptions(row: ImportRow, rows: ImportRow[], transactions: Transaction[]): ReimbursementOption[] {
-  const inWindow = (date: string) => date <= row.date && daysBetween(date, row.date) <= REIMBURSEMENT_WINDOW_DAYS;
+  return offsetOptions(row, rows, transactions, REIMBURSEMENT_WINDOW_DAYS, false)
+    .sort((a, b) => b.date.localeCompare(a.date));
+}
+
+const REFUND_WINDOW_DAYS = 120;
+
+/**
+ * Compras que um estorno recebido em `row.date` pode estar devolvendo: de
+ * até 120 dias antes (devolução de loja demora), com valor IGUAL ou maior
+ * (estorno total é o caso comum). Ordem de preferência: mesmo
+ * estabelecimento com o valor exato, mesmo estabelecimento, e o resto (da
+ * mais recente pra mais antiga).
+ */
+export function refundOptions(row: ImportRow, rows: ImportRow[], transactions: Transaction[]): ReimbursementOption[] {
+  const rank = (o: ReimbursementOption) => (o.sameMerchant ? (Math.abs(o.amount - row.amount) < 0.005 ? 0 : 1) : 2);
+  return offsetOptions(row, rows, transactions, REFUND_WINDOW_DAYS, true)
+    .sort((a, b) => rank(a) - rank(b) || b.date.localeCompare(a.date));
+}
+
+/** Opções da prévia pra uma linha de reembolso ou estorno. */
+export function offsetOptionsFor(row: ImportRow, rows: ImportRow[], transactions: Transaction[]): ReimbursementOption[] {
+  return row.kind === "refund" ? refundOptions(row, rows, transactions) : reimbursementOptions(row, rows, transactions);
+}
+
+function offsetOptions(row: ImportRow, rows: ImportRow[], transactions: Transaction[], windowDays: number, allowEqual: boolean): ReimbursementOption[] {
+  const inWindow = (date: string) => date <= row.date && daysBetween(date, row.date) <= windowDays;
+  const bigEnough = (amount: number) => (allowEqual ? amount > row.amount - 0.005 : amount > row.amount);
+  const key = merchantKey(row.bankDescription);
+  const same = (bankName: string) => key !== "" && merchantKey(bankName) === key;
   const fromRows: ReimbursementOption[] = rows
-    .filter((r) => r.id !== row.id && r.kind === "transaction" && r.type === "expense" && r.amount > row.amount && inWindow(r.date))
-    .map((r) => ({ target: { kind: "row", rowId: r.id }, description: r.description, date: r.date, amount: r.amount }));
+    .filter((r) => r.id !== row.id && r.kind === "transaction" && r.type === "expense" && bigEnough(r.amount) && inWindow(r.date))
+    .map((r) => ({ target: { kind: "row", rowId: r.id }, description: r.description, date: r.date, amount: r.amount, sameMerchant: same(r.bankDescription) }));
   const fromSaved: ReimbursementOption[] = transactions
-    .filter((t) => t.type === "expense" && !t.split_group_id && t.amount > row.amount && inWindow(t.date))
-    .map((t) => ({ target: { kind: "transaction", transactionId: t.id }, description: t.description, date: t.date, amount: t.amount }));
-  return [...fromRows, ...fromSaved].sort((a, b) => b.date.localeCompare(a.date));
+    .filter((t) => t.type === "expense" && !t.split_group_id && bigEnough(t.amount) && inWindow(t.date))
+    .map((t) => ({ target: { kind: "transaction", transactionId: t.id }, description: t.description, date: t.date, amount: t.amount, sameMerchant: same(t.bank_description || t.description) }));
+  return [...fromRows, ...fromSaved];
 }
 
 export function reimbursementTargetKey(target: ReimbursementTarget): string {
@@ -415,10 +468,16 @@ export function reimbursementTargetKey(target: ReimbursementTarget): string {
 /** Resultado de juntar a prévia no que vai de fato pro banco. */
 export interface ImportPlan {
   inserts: { rowId: string; transaction: Omit<Transaction, "id"> }[];
-  /** Transações já gravadas que recebem reembolso (valor abatido). */
+  /** Transações já gravadas que recebem reembolso/estorno (valor abatido). */
   updates: { transaction: Transaction; rowIds: string[] }[];
-  /** Linhas de reembolso cobertas por um insert (gravadas junto com ele). */
+  /** Transações já gravadas anuladas por um estorno total (excluídas). */
+  deletes: { transaction: Transaction; rowIds: string[] }[];
+  /** Linhas de reembolso/estorno cobertas por um insert (gravadas junto com
+   * ele), e compras deste extrato anuladas por estorno total. */
   reimbursementRowIds: string[];
+  /** Impressões digitais de linhas que não viram transação nenhuma (compra
+   * + estorno total) — vão pra import_handled_refs, pra não voltarem. */
+  handledRefs: string[];
 }
 
 export interface PlanOptions {
@@ -434,14 +493,18 @@ function formatBRL(value: number): string {
 }
 
 function reimbursementNote(rows: ImportRow[]): string {
-  return rows.map((r) => `Reembolso de ${formatBRL(r.amount)} (${r.description})`).join("; ");
+  return rows
+    .map((r) => (r.kind === "refund" ? `Estorno de ${formatBRL(r.amount)}` : `Reembolso de ${formatBRL(r.amount)} (${r.description})`))
+    .join("; ");
 }
 
 /**
  * Transforma as linhas marcadas da prévia em escritas no banco, validando
  * tudo antes (nada é gravado se der erro): retorna a mensagem do problema ou
- * o plano. Reembolsos abatem o valor da despesa e entram nas import_refs
- * dela — não viram receita.
+ * o plano. Reembolsos e estornos abatem o valor da despesa e entram nas
+ * import_refs dela — não viram receita. Estorno que cobre o valor todo
+ * anula a compra: nenhuma das duas fica gravada (a já gravada é excluída) e
+ * as impressões digitais vão pra handledRefs.
  */
 export function planImport(rows: ImportRow[], opts: PlanOptions): ImportPlan | { error: string } {
   const included = rows.filter((r) => r.include);
@@ -453,42 +516,70 @@ export function planImport(rows: ImportRow[], opts: PlanOptions): ImportPlan | {
   }
 
   const reimbursementsByTarget = new Map<string, ImportRow[]>();
-  for (const r of included.filter((row) => row.kind === "reimbursement")) {
-    if (!r.reimbursementTarget) return { error: `Escolha de qual despesa é o reembolso "${r.description}".` };
+  for (const r of included.filter((row) => row.kind === "reimbursement" || row.kind === "refund")) {
+    if (!r.reimbursementTarget) {
+      return { error: `Escolha de qual ${r.kind === "refund" ? "compra é o estorno" : "despesa é o reembolso"} "${r.description}".` };
+    }
     const key = reimbursementTargetKey(r.reimbursementTarget);
     reimbursementsByTarget.set(key, [...(reimbursementsByTarget.get(key) ?? []), r]);
   }
 
   const updates: ImportPlan["updates"] = [];
+  const deletes: ImportPlan["deletes"] = [];
   const reimbursementRowIds: string[] = [];
+  const handledRefs: string[] = [];
+  /** Compras deste extrato anuladas por estorno total: não são inseridas. */
+  const cancelledRowIds = new Set<string>();
   for (const reimbursements of reimbursementsByTarget.values()) {
     const total = reimbursements.reduce((sum, r) => sum + r.amount, 0);
     const target = reimbursements[0].reimbursementTarget!;
+    const hasRefund = reimbursements.some((r) => r.kind === "refund");
+    const fingerprints = reimbursements.map((r) => r.fingerprint);
+    const rowIds = reimbursements.map((r) => r.id);
+    // Valor todo: só um estorno anula a compra (reembolso de amigo cobrindo
+    // tudo é engano — aí era melhor nem lançar a despesa).
+    const checkTotal = (amount: number, description: string): "partial" | "full" | { error: string } => {
+      if (total > amount + 0.005) return { error: `O que foi abatido de "${description}" passa do valor dela — confira.` };
+      if (total < amount - 0.005) return "partial";
+      return hasRefund ? "full" : { error: `Os reembolsos de "${description}" somam o valor todo — confira.` };
+    };
     if (target.kind === "row") {
       const expense = rows.find((r) => r.id === target.rowId);
       if (!expense || !expense.include || expense.kind !== "transaction" || expense.type !== "expense") {
-        return { error: `A despesa do reembolso "${reimbursements[0].description}" precisa estar marcada pra importar.` };
+        return { error: `A compra/despesa de "${reimbursements[0].description}" precisa estar marcada pra importar.` };
       }
-      if (total >= expense.amount - 0.005) return { error: `Os reembolsos de "${expense.description}" somam o valor todo ou mais — confira.` };
-      reimbursementRowIds.push(...reimbursements.map((r) => r.id));
+      const result = checkTotal(expense.amount, expense.description);
+      if (typeof result === "object") return result;
+      reimbursementRowIds.push(...rowIds);
+      if (result === "full") {
+        cancelledRowIds.add(expense.id);
+        reimbursementRowIds.push(expense.id);
+        handledRefs.push(expense.fingerprint, ...fingerprints);
+      }
     } else {
       const saved = opts.transactions.find((t) => t.id === target.transactionId);
-      if (!saved) return { error: `A despesa do reembolso "${reimbursements[0].description}" não existe mais.` };
-      if (total >= saved.amount - 0.005) return { error: `Os reembolsos de "${saved.description}" somam o valor todo ou mais — confira.` };
+      if (!saved) return { error: `A compra/despesa de "${reimbursements[0].description}" não existe mais.` };
+      const result = checkTotal(saved.amount, saved.description);
+      if (typeof result === "object") return result;
+      if (result === "full") {
+        deletes.push({ transaction: saved, rowIds });
+        handledRefs.push(...(saved.import_refs ?? []), ...fingerprints);
+        continue;
+      }
       updates.push({
         transaction: {
           ...saved,
           amount: Math.round((saved.amount - total) * 100) / 100,
           notes: [saved.notes, reimbursementNote(reimbursements)].filter(Boolean).join("\n"),
-          import_refs: [...(saved.import_refs ?? []), ...reimbursements.map((r) => r.fingerprint)],
+          import_refs: [...(saved.import_refs ?? []), ...fingerprints],
         },
-        rowIds: reimbursements.map((r) => r.id),
+        rowIds,
       });
     }
   }
 
   const inserts = included
-    .filter((r) => r.kind === "transaction")
+    .filter((r) => r.kind === "transaction" && !cancelledRowIds.has(r.id))
     .map((r) => {
       const reimbursements = reimbursementsByTarget.get(reimbursementTargetKey({ kind: "row", rowId: r.id })) ?? [];
       const reimbursed = reimbursements.reduce((sum, x) => sum + x.amount, 0);
@@ -508,6 +599,6 @@ export function planImport(rows: ImportRow[], opts: PlanOptions): ImportPlan | {
       return { rowId: r.id, transaction };
     });
 
-  return { inserts, updates, reimbursementRowIds };
+  return { inserts, updates, deletes, reimbursementRowIds, handledRefs };
 }
 

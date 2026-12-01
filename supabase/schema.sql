@@ -591,5 +591,31 @@ alter table public.transactions add column if not exists import_refs text[];
 create index if not exists transactions_import_refs_idx
   on public.transactions using gin (import_refs) where import_refs is not null;
 
+-- ============================================================================
+-- MIGRAÇÃO: linhas de extrato já tratadas (estorno total)
+-- ============================================================================
+
+-- Impressões digitais de linhas de extrato que foram tratadas SEM virar
+-- transação — hoje, a compra e o estorno total que se anulam (nenhum dos
+-- dois fica gravado). Sem isso, reimportar o mesmo extrato traria os dois de
+-- volta. Mesma "impressão digital" de transactions.import_refs.
+create table if not exists public.import_handled_refs (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  ref text not null,
+  reason text not null check (reason in ('refund')),
+  created_at timestamptz not null default now(),
+  primary key (user_id, ref)
+);
+
+alter table public.import_handled_refs enable row level security;
+
+drop policy if exists "Users can manage own import handled refs" on public.import_handled_refs;
+create policy "Users can manage own import handled refs"
+on public.import_handled_refs
+for all
+to authenticated
+using ((select auth.uid()) = user_id)
+with check ((select auth.uid()) = user_id);
+
 -- Faz a API do Supabase enxergar as tabelas/colunas novas na hora.
 notify pgrst, 'reload schema';

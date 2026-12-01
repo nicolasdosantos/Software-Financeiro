@@ -12,10 +12,11 @@ import { readXlsxRows } from "../../lib/xlsxReader";
 import { detectStatementProfile, reconciliationGap } from "../../lib/statementProfiles";
 import type { StatementBalances } from "../../lib/statementProfiles";
 import {
-  buildImportMemory, buildImportRows, findNewDuplicates, importFingerprints, isRowDuplicate, merchantKey, planImport,
-  reimbursementOptions, reimbursementTargetKey, suggestInvoiceTarget,
+  buildImportMemory, buildImportRows, findNewDuplicates, importFingerprints, isRowDuplicate, merchantKey, offsetOptionsFor,
+  planImport, refundOptions, reimbursementOptions, reimbursementTargetKey, suggestInvoiceTarget,
 } from "../../lib/importSuggestions";
-import type { ImportRow, SuggestionSource } from "../../lib/importSuggestions";
+import type { ImportPlan, ImportRow, SuggestionSource } from "../../lib/importSuggestions";
+import { ConfirmDeleteDialog } from "./shared/ConfirmDeleteDialog";
 import { Modal } from "./shared/Modal";
 import { Button } from "./ui/button";
 import { Label } from "./ui/label";
@@ -93,8 +94,8 @@ function invoiceOptions(paidAt: string): string[] {
 export function ImportTransactionsModal({ open, onClose }: ImportTransactionsModalProps) {
   const {
     categories, transactions, cards, invoicePayments,
-    addTransactionsBulk, addInvoicePayment, updateTransaction,
-    fetchTransactionsInRange, fetchTransactionsByImportRefs, fetchInvoicePayments,
+    addTransactionsBulk, addInvoicePayment, updateTransaction, deleteTransaction,
+    fetchTransactionsInRange, fetchTransactionsByImportRefs, fetchInvoicePayments, fetchHandledRefs, addHandledRefs,
   } = useFinance();
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Trava síncrona contra clique duplo em "Importar": o estado `importing`
@@ -110,6 +111,9 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
   const [creditCardId, setCreditCardId] = useState("");
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [importing, setImporting] = useState(false);
+  /** Plano esperando o usuário confirmar a exclusão de compras já gravadas
+   * (estorno total). */
+  const [pendingPlan, setPendingPlan] = useState<ImportPlan | null>(null);
 
   function reset() {
     setStep("upload");
@@ -140,8 +144,10 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
   async function buildPreview(parsed: ParsedTransaction[]) {
     setLoadingPreview(true);
     try {
-      const existing = await fetchExisting(parsed, importFingerprints(parsed));
+      const fingerprints = importFingerprints(parsed);
+      const [existing, handledRefs] = await Promise.all([fetchExisting(parsed, fingerprints), fetchHandledRefs(fingerprints)]);
       setPreviewRows(buildImportRows(parsed, {
+        handledRefs,
         categories,
         memory: buildImportMemory(transactions),
         existing,
@@ -305,7 +311,9 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
    * pagamento de fatura (só o que parece pagamento de fatura, com cartão). */
   function kindOptions(row: ImportRow): { value: string; label: string }[] {
     const options = [{ value: "expense", label: "Despesa" }, { value: "income", label: "Receita" }];
-    if (row.type === "income" || row.kind === "reimbursement") options.push({ value: "reimbursement", label: "Reembolso" });
+    if (row.type === "income" || row.kind === "reimbursement" || row.kind === "refund") {
+      options.push({ value: "reimbursement", label: "Reembolso" }, { value: "refund", label: "Estorno" });
+    }
     if (row.looksLikeInvoicePayment && cards.length > 0) options.push({ value: "invoicePayment", label: "Fatura" });
     return options;
   }
@@ -318,6 +326,10 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
     if (value === "invoicePayment") {
       const invoiceTarget = row.invoiceTarget ?? suggestInvoiceTarget(row.amount, row.date, cards, transactions, invoicePayments);
       updateRow(id, { kind: "invoicePayment", invoiceTarget });
+    } else if (value === "refund") {
+      const candidate = { ...row, type: "income" as const, kind: "refund" as const };
+      const reimbursementTarget = refundOptions(candidate, previewRows, transactions)[0]?.target ?? null;
+      updateRow(id, { kind: "refund", type: "income", reimbursementTarget });
     } else if (value === "reimbursement") {
       // Reembolso é sempre dinheiro que entrou.
       const reimbursementTarget = row.reimbursementTarget ?? reimbursementOptions({ ...row, type: "income" }, previewRows, transactions)[0]?.target ?? null;
@@ -329,7 +341,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
   function updateReimbursementTarget(id: string, key: string) {
     const row = previewRows.find(r => r.id === id);
     if (!row) return;
-    const option = reimbursementOptions(row, previewRows, transactions).find(o => reimbursementTargetKey(o.target) === key);
+    const option = offsetOptionsFor(row, previewRows, transactions).find(o => reimbursementTargetKey(o.target) === key);
     if (option) updateRow(id, { reimbursementTarget: option.target });
   }
   function updateInvoiceCard(id: string, cardId: string) {
@@ -370,7 +382,16 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
       toast.error(plan.error);
       return;
     }
+    // Estorno total de compra já gravada exclui a compra: pede confirmação.
+    if (plan.deletes.length > 0) {
+      setPendingPlan(plan);
+      return;
+    }
+    await runImport(plan);
+  }
 
+  async function runImport(plan: ImportPlan) {
+    if (importLockRef.current) return;
     importLockRef.current = true;
     setImporting(true);
     try {
@@ -378,16 +399,19 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
       // usuário revisava a prévia (outra aba, outro aparelho).
       let freshExisting: Transaction[];
       let freshPayments: typeof invoicePayments;
+      let freshHandled: Set<string>;
       try {
-        [freshExisting, freshPayments] = await Promise.all([
-          fetchExisting(previewRows, previewRows.map(r => r.fingerprint)),
+        const fingerprints = previewRows.map(r => r.fingerprint);
+        [freshExisting, freshPayments, freshHandled] = await Promise.all([
+          fetchExisting(previewRows, fingerprints),
           fetchInvoicePayments(),
+          fetchHandledRefs(fingerprints),
         ]);
       } catch {
         toast.error("Não consegui conferir duplicatas agora. Verifique a conexão e tente de novo.");
         return;
       }
-      const newDuplicates = findNewDuplicates(previewRows, freshExisting, invoicePayments, freshPayments);
+      const newDuplicates = findNewDuplicates(previewRows, freshExisting, invoicePayments, freshPayments, freshHandled);
       if (newDuplicates.length > 0) {
         setPreviewRows(prev => prev.map(r => newDuplicates.includes(r.id) ? { ...r, include: false, duplicateTransaction: true } : r));
         toast.warning(`${newDuplicates.length} lançamento${newDuplicates.length === 1 ? " foi gravado" : "s foram gravados"} enquanto você revisava — desmarquei pra não duplicar. Confira e importe de novo.`);
@@ -405,7 +429,9 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
       }
 
       // 2) reembolsos abatidos de transações já gravadas.
-      let reimbursedDone = plan.reimbursementRowIds.length;
+      // Só as linhas de reembolso/estorno (não a compra anulada junto).
+      const offsetRowIds = new Set(previewRows.filter(r => r.kind === "reimbursement" || r.kind === "refund").map(r => r.id));
+      let reimbursedDone = plan.reimbursementRowIds.filter(id => offsetRowIds.has(id)).length;
       for (const update of plan.updates) {
         try {
           await updateTransaction(update.transaction);
@@ -417,7 +443,27 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
         setPreviewRows(prev => prev.filter(r => !update.rowIds.includes(r.id)));
       }
 
-      // 3) pagamentos de fatura.
+      // 3) estornos totais de compras já gravadas: a compra sai.
+      for (const removal of plan.deletes) {
+        try {
+          await deleteTransaction(removal.transaction.id);
+        } catch {
+          toast.error("Parte da importação foi gravada, mas a exclusão de uma compra estornada falhou. O que falta continua na lista pra tentar de novo.");
+          return;
+        }
+        reimbursedDone += removal.rowIds.length;
+        setPreviewRows(prev => prev.filter(r => !removal.rowIds.includes(r.id)));
+      }
+      // ...e as linhas do extrato que ela e o estorno representavam ficam
+      // marcadas, pra reimportar não trazer de volta.
+      if (plan.handledRefs.length > 0) {
+        const remembered = await addHandledRefs(plan.handledRefs).catch(() => false);
+        if (!remembered) {
+          toast.warning("Estorno aplicado, mas sem a migração mais recente do supabase/schema.sql ele pode voltar se você reimportar o mesmo extrato.");
+        }
+      }
+
+      // 4) pagamentos de fatura.
       let paymentsDone = 0;
       for (const r of includedPayments) {
         if (!r.invoiceTarget) continue;
@@ -433,7 +479,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
 
       const parts = [];
       if (plan.inserts.length > 0) parts.push(`${plan.inserts.length} transaç${plan.inserts.length === 1 ? "ão" : "ões"}`);
-      if (reimbursedDone > 0) parts.push(`${reimbursedDone} reembolso${reimbursedDone === 1 ? "" : "s"} abatido${reimbursedDone === 1 ? "" : "s"}`);
+      if (reimbursedDone > 0) parts.push(`${reimbursedDone} reembolso${reimbursedDone === 1 ? "" : "s"}/estorno${reimbursedDone === 1 ? "" : "s"} aplicado${reimbursedDone === 1 ? "" : "s"}`);
       if (paymentsDone > 0) parts.push(`${paymentsDone} pagamento${paymentsDone === 1 ? "" : "s"} de fatura`);
       toast.success(`Importado: ${parts.join(", ")}.`);
       reset();
@@ -583,12 +629,15 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
             <div className="divide-y" style={{ borderColor: "var(--border)" }}>
               {previewRows.map(row => {
                 const isPayment = row.kind === "invoicePayment";
-                const isReimbursement = row.kind === "reimbursement";
+                const isReimbursement = row.kind === "reimbursement" || row.kind === "refund";
                 const reimbursedHere = previewRows
-                  .filter(r => r.include && r.kind === "reimbursement" && r.reimbursementTarget?.kind === "row" && r.reimbursementTarget.rowId === row.id)
+                  .filter(r => r.include && (r.kind === "reimbursement" || r.kind === "refund") && r.reimbursementTarget?.kind === "row" && r.reimbursementTarget.rowId === row.id)
                   .reduce((sum, r) => sum + r.amount, 0);
                 const flags = [
-                  reimbursedHere > 0 && `reembolsado ${formatCurrency(reimbursedHere)} → fica ${formatCurrency(row.amount - reimbursedHere)}`,
+                  reimbursedHere > 0 && (reimbursedHere >= row.amount - 0.005
+                    ? "estornada por inteiro — compra e estorno não serão gravados"
+                    : `abatido ${formatCurrency(reimbursedHere)} → fica ${formatCurrency(row.amount - reimbursedHere)}`),
+                  row.looksLikeRefund && row.kind === "transaction" && "parece estorno, mas não achei a compra — mude o tipo pra Estorno e escolha",
                   row.postedDate && `no banco em ${toLocalDate(row.postedDate).toLocaleDateString("pt-BR")}`,
                   row.description !== row.bankDescription && `no extrato: ${row.bankDescription}`,
                   row.nameSource === "history" && "nome lembrado",
@@ -652,7 +701,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
                     ) : isReimbursement ? (
                       <ReimbursementSelect
                         row={row}
-                        options={reimbursementOptions(row, previewRows, transactions)}
+                        options={offsetOptionsFor(row, previewRows, transactions)}
                         onChange={(key) => updateReimbursementTarget(row.id, key)}
                       />
                     ) : (
@@ -688,6 +737,21 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
           </div>
         </div>
       )}
+      <ConfirmDeleteDialog
+        open={pendingPlan !== null}
+        onClose={() => setPendingPlan(null)}
+        onConfirm={async () => {
+          const plan = pendingPlan;
+          setPendingPlan(null);
+          if (plan) await runImport(plan);
+        }}
+        title="Excluir compras estornadas?"
+        description={`Estorno total: ${pendingPlan?.deletes.map(d => `"${d.transaction.description}" (${formatCurrency(d.transaction.amount)})`).join(", ")} ${pendingPlan?.deletes.length === 1 ? "será excluída" : "serão excluídas"}, junto com o estorno. Não dá pra desfazer.`}
+        errorLog="Erro ao importar com estorno total:"
+        icon="↩️"
+        confirmLabel="Excluir e importar"
+        confirmingLabel="Importando..."
+      />
     </Modal>
   );
 }
@@ -717,19 +781,20 @@ function ReimbursementSelect({ row, options, onChange }: {
   if (options.length === 0) {
     return (
       <span className="shrink-0" style={{ width: 272, fontSize: "0.72rem", color: "var(--warning)" }}>
-        Nenhuma despesa maior que esse valor nos últimos 60 dias.
+        {row.kind === "refund" ? "Nenhuma compra desse valor ou maior nos últimos 120 dias." : "Nenhuma despesa maior que esse valor nos últimos 60 dias."}
       </span>
     );
   }
   return (
     <Select value={row.reimbursementTarget ? reimbursementTargetKey(row.reimbursementTarget) : undefined} onValueChange={onChange}>
-      <SelectTrigger className="shrink-0" style={{ width: 272 }} size="sm" aria-label={`Despesa reembolsada por "${row.description}"`}>
-        <SelectValue placeholder="De qual despesa?" />
+      <SelectTrigger className="shrink-0" style={{ width: 272 }} size="sm" aria-label={`Despesa abatida por "${row.description}"`}>
+        <SelectValue placeholder={row.kind === "refund" ? "Estorno de qual compra?" : "De qual despesa?"} />
       </SelectTrigger>
       <SelectContent>
         {options.map(o => (
           <SelectItem key={reimbursementTargetKey(o.target)} value={reimbursementTargetKey(o.target)}>
-            {o.description} · {toLocalDate(o.date).toLocaleDateString("pt-BR")} · {formatCurrency(o.amount)} → fica {formatCurrency(o.amount - row.amount)}
+            {o.description} · {toLocalDate(o.date).toLocaleDateString("pt-BR")} · {formatCurrency(o.amount)}
+            {o.amount - row.amount < 0.005 ? " → anula a compra" : ` → fica ${formatCurrency(o.amount - row.amount)}`}
           </SelectItem>
         ))}
       </SelectContent>
