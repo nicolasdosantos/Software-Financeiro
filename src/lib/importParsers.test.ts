@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildTransactionsFromCsv,
   guessColumnMapping,
+  guessPaymentMethod,
   parseAmount,
   parseCsv,
   parseFlexibleDate,
@@ -208,5 +209,37 @@ describe("buildTransactionsFromCsv", () => {
   it("usa uma descrição padrão quando a coluna de descrição vem vazia", () => {
     const rows = [["10/09/2026", "", "-50,00"]];
     expect(buildTransactionsFromCsv(rows, mapping)[0].description).toBe("Transação importada");
+  });
+});
+
+describe("guessPaymentMethod", () => {
+  it("reconhece Pix, inclusive quando a descrição também fala em transferência", () => {
+    expect(guessPaymentMethod("PIX ENVIADO - FULANO DE TAL")).toBe("pix");
+    expect(guessPaymentMethod("Transferência enviada pelo Pix")).toBe("pix");
+    expect(guessPaymentMethod("TRANSFERENCIA PIX REM: MARIA")).toBe("pix");
+  });
+
+  it("reconhece boleto, saque e transferência", () => {
+    expect(guessPaymentMethod("PAGAMENTO DE BOLETO - ENEL")).toBe("boleto");
+    expect(guessPaymentMethod("PAGTO TITULO BANCO X")).toBe("boleto");
+    expect(guessPaymentMethod("SAQUE 24H BANCO24HORAS")).toBe("cash");
+    expect(guessPaymentMethod("TED ENVIADA 237 0001")).toBe("transfer");
+    expect(guessPaymentMethod("Transferência enviada")).toBe("transfer");
+  });
+
+  it("reconhece compra no débito e no crédito, ignorando acentos e caixa", () => {
+    expect(guessPaymentMethod("Compra no débito - Padaria")).toBe("debit");
+    expect(guessPaymentMethod("COMPRA CARTAO DEBITO MERCADO")).toBe("debit");
+    expect(guessPaymentMethod("compra cartão - posto shell")).toBe("debit");
+    expect(guessPaymentMethod("Compra no crédito - Loja")).toBe("credit");
+  });
+
+  it("não chuta quando nada bate com segurança", () => {
+    expect(guessPaymentMethod("MERCADO PAO DE ACUCAR")).toBeNull();
+    expect(guessPaymentMethod("Netflix.com")).toBeNull();
+    // "CRÉDITO EM CONTA" é dinheiro entrando, não compra no cartão de crédito
+    expect(guessPaymentMethod("CREDITO EM CONTA SALARIO")).toBeNull();
+    // "PIXEL" não é Pix
+    expect(guessPaymentMethod("PIXEL STORE")).toBeNull();
   });
 });

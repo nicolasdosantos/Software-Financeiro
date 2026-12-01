@@ -4,8 +4,10 @@ import { toast } from "sonner";
 import { Upload, AlertTriangle } from "lucide-react";
 import { useFinance, formatCurrency, toLocalDate } from "../context/FinanceContext";
 import {
-  parseOfx, parseCsv, guessColumnMapping, buildTransactionsFromCsv,
+  parseOfx, parseCsv, guessColumnMapping, buildTransactionsFromCsv, guessPaymentMethod,
 } from "../../lib/importParsers";
+import { isPaymentMethod, PAYMENT_METHODS } from "../../lib/paymentMethods";
+import type { PaymentMethod } from "../../lib/paymentMethods";
 import type { ParsedTransaction, CsvColumnMapping, ParsedCsv } from "../../lib/importParsers";
 import { Modal } from "./shared/Modal";
 import { Button } from "./ui/button";
@@ -20,8 +22,14 @@ interface ImportTransactionsModalProps {
 
 type Step = "upload" | "mapping" | "preview";
 
+/** Valor do <Select> de forma de pagamento para "não informado" — o Select
+ * não aceita string vazia como valor de item. */
+const NO_PAYMENT_METHOD = "none";
+
 interface PreviewRow extends ParsedTransaction {
   categoryId: string;
+  /** Sugerida pela descrição (guessPaymentMethod), editável na prévia. */
+  paymentMethod: PaymentMethod | null;
   include: boolean;
   isDuplicate: boolean;
 }
@@ -78,7 +86,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
     const defaultCategoryId = categories[0]?.id || "";
     setPreviewRows(parsed.map(p => {
       const isDuplicate = isDuplicateOf(p);
-      return { ...p, categoryId: defaultCategoryId, isDuplicate, include: !isDuplicate };
+      return { ...p, categoryId: defaultCategoryId, paymentMethod: guessPaymentMethod(p.description), isDuplicate, include: !isDuplicate };
     }));
     setStep("preview");
   }
@@ -130,6 +138,16 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
   function updateCategory(index: number, categoryId: string) {
     setPreviewRows(prev => prev.map((r, i) => i === index ? { ...r, categoryId } : r));
   }
+  function updatePaymentMethod(index: number, value: string) {
+    const paymentMethod = isPaymentMethod(value) ? value : null;
+    setPreviewRows(prev => prev.map((r, i) => i === index ? { ...r, paymentMethod } : r));
+  }
+  // Extrato de cartão de crédito inteiro, por exemplo: tudo é crédito, não
+  // faz sentido trocar linha por linha.
+  function setPaymentMethodForAll(value: string) {
+    const paymentMethod = isPaymentMethod(value) ? value : null;
+    setPreviewRows(prev => prev.map(r => ({ ...r, paymentMethod })));
+  }
   function toggleType(index: number) {
     setPreviewRows(prev => prev.map((r, i) => i === index ? { ...r, type: r.type === "income" ? "expense" : "income" } : r));
   }
@@ -151,6 +169,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
         description: r.description,
         category: r.categoryId,
         date: r.date,
+        ...(r.paymentMethod ? { payment_method: r.paymentMethod } : {}),
       })));
       toast.success(`${includedRows.length} transaç${includedRows.length === 1 ? "ão importada" : "ões importadas"} com sucesso!`);
       handleClose();
@@ -162,7 +181,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
   }
 
   return (
-    <Modal open={open} onClose={handleClose} title="Importar Extrato" maxWidth={620}>
+    <Modal open={open} onClose={handleClose} title="Importar Extrato" maxWidth={720}>
       {step === "upload" && (
         <div className="space-y-4">
           <p style={{ color: "var(--muted-foreground)", fontSize: "0.85rem" }}>
@@ -240,6 +259,20 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
               </p>
             </div>
           )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span style={{ color: "var(--muted-foreground)", fontSize: "0.78rem" }}>
+              Forma de pagamento sugerida pela descrição — confira antes de importar.
+            </span>
+            <Select value="" onValueChange={setPaymentMethodForAll}>
+              <SelectTrigger className="w-48" size="sm" aria-label="Definir a forma de pagamento de todas as linhas">
+                <SelectValue placeholder="Definir para todas..." />
+              </SelectTrigger>
+              <SelectContent>
+                {PAYMENT_METHODS.map(m => <SelectItem key={m.id} value={m.id}>{m.icon} {m.label}</SelectItem>)}
+                <SelectItem value={NO_PAYMENT_METHOD}>— Não informado</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
           <div className="rounded-xl overflow-y-auto" style={{ border: "1px solid var(--border)", maxHeight: 360 }}>
             <div className="divide-y" style={{ borderColor: "var(--border)" }}>
               {previewRows.map((row, i) => (
@@ -264,6 +297,13 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
                     <SelectTrigger className="w-36 shrink-0" size="sm"><SelectValue /></SelectTrigger>
                     <SelectContent>
                       {categories.map(c => <SelectItem key={c.id} value={c.id}>{c.icon} {c.name}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                  <Select value={row.paymentMethod ?? NO_PAYMENT_METHOD} onValueChange={(v) => updatePaymentMethod(i, v)}>
+                    <SelectTrigger className="w-32 shrink-0" size="sm" aria-label={`Forma de pagamento de "${row.description}"`}><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {PAYMENT_METHODS.map(m => <SelectItem key={m.id} value={m.id}>{m.icon} {m.shortLabel}</SelectItem>)}
+                      <SelectItem value={NO_PAYMENT_METHOD}>— Não inf.</SelectItem>
                     </SelectContent>
                   </Select>
                   <span className="shrink-0" style={{ fontFamily: "var(--font-mono)", fontSize: "0.8rem", fontWeight: 600, width: 84, textAlign: "right", color: row.type === "income" ? "var(--success)" : "var(--red)" }}>

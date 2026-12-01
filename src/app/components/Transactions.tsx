@@ -2,15 +2,22 @@ import { Fragment, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "motion/react";
-import { Plus, Search, Edit2, Trash2, ChevronUp, ChevronDown, ChevronRight, X, Copy, Ban, Upload } from "lucide-react";
+import { Plus, Search, Edit2, Trash2, ChevronUp, ChevronDown, ChevronRight, X, Copy, Ban, Upload, Wallet } from "lucide-react";
 import { toast } from "sonner";
 import { useFinance, formatCurrency, getMonthName, getTodayDateInput, toLocalDate, getDistinctMonths } from "../context/FinanceContext";
 import type { Transaction, RecurringTransaction, NewRecurringTransaction, NewSplitTransaction } from "../context/FinanceContext";
+import { useAuth } from "../context/AuthContext";
+import {
+  getPaymentMethodInfo, isPaymentMethod, loadLastPaymentMethod, saveLastPaymentMethod,
+  PAYMENT_METHODS, UNSPECIFIED_PAYMENT_METHOD, UNSPECIFIED_PAYMENT_METHOD_INFO,
+} from "../../lib/paymentMethods";
+import type { PaymentMethod, PaymentMethodKey } from "../../lib/paymentMethods";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { useOpenAddFromNav } from "../hooks/useOpenAddFromNav";
 import { Modal } from "./shared/Modal";
 import { ImportTransactionsModal } from "./ImportTransactions";
 import { ConfirmDeleteDialog } from "./shared/ConfirmDeleteDialog";
+import { PaymentMethodPicker } from "./shared/PaymentMethodPicker";
 import { EmptyState } from "./shared/EmptyState";
 import { Skeleton } from "./ui/skeleton";
 import { Button } from "./ui/button";
@@ -147,6 +154,105 @@ function buildListRows(list: Transaction[], mode: SplitDisplayMode): ListRow[] {
   return rows;
 }
 
+/** Chave de filtro/agrupamento de uma transação: a forma dela, ou
+ * "unspecified" quando não tem (ou tem um valor desconhecido). */
+function paymentKeyOf(tx: Transaction): PaymentMethodKey {
+  return isPaymentMethod(tx.payment_method) ? tx.payment_method : UNSPECIFIED_PAYMENT_METHOD;
+}
+
+/** Forma de pagamento comum a todas as partes de uma compra dividida, ou
+ * null se nenhuma tiver forma (ou se as partes divergirem — dá pra editar
+ * uma parte só depois de criada). */
+function commonPaymentMethod(parts: Transaction[]): PaymentMethod | null {
+  const first = parts[0]?.payment_method;
+  if (!isPaymentMethod(first)) return null;
+  return parts.every(p => p.payment_method === first) ? first : null;
+}
+
+/** Selo pequeno com a forma de pagamento, ao lado da categoria na lista.
+ * Transação sem forma não mostra selo nenhum — com o histórico inteiro como
+ * "não informado" no começo, um selo cinza em toda linha só poluiria. */
+function PaymentMethodBadge({ method, size = "md" }: { method: string | null | undefined; size?: "sm" | "md" }) {
+  if (!isPaymentMethod(method)) return null;
+  const info = getPaymentMethodInfo(method);
+  return (
+    <span className={`${size === "sm" ? "px-1.5 py-0.5" : "px-2 py-1"} rounded-full text-xs whitespace-nowrap`}
+      title={info.label}
+      style={{ background: `${info.color}20`, color: info.color }}>
+      <span aria-hidden="true">{info.icon}</span> {info.shortLabel}
+    </span>
+  );
+}
+
+interface BulkPaymentMethodFormProps {
+  /** As transações visíveis com os filtros atuais — é sobre elas que a
+   * ação age, então dá pra mirar com os filtros (mês, categoria, busca). */
+  transactions: Transaction[];
+  onApply: (ids: string[], method: PaymentMethod | null) => Promise<void>;
+  onClose: () => void;
+}
+
+function BulkPaymentMethodForm({ transactions, onApply, onClose }: BulkPaymentMethodFormProps) {
+  const [method, setMethod] = useState<PaymentMethod | null>(null);
+  // Desligado por padrão: o caso comum é preencher só as que ainda estão
+  // sem forma, sem sobrescrever o que alguém já marcou à mão.
+  const [includeAlreadySet, setIncludeAlreadySet] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  const withoutMethod = transactions.filter(t => !isPaymentMethod(t.payment_method));
+  const targets = includeAlreadySet ? transactions : withoutMethod;
+  const alreadySetCount = transactions.length - withoutMethod.length;
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (submitting || !method || targets.length === 0) return;
+    setSubmitting(true);
+    try {
+      await onApply(targets.map(t => t.id), method);
+      toast.success(`Forma de pagamento definida em ${targets.length} ${targets.length === 1 ? "transação" : "transações"}.`);
+      onClose();
+    } catch (err) {
+      console.error("Erro ao definir forma de pagamento em lote:", err);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-4">
+      <p style={{ color: "var(--muted-foreground)", fontSize: "0.85rem" }}>
+        Vale para as transações que estão na lista agora, com os filtros atuais. Filtre antes por mês,
+        categoria ou busca para escolher quais mudar (ex: só &quot;Uber&quot; de novembro).
+      </p>
+      <div className="space-y-1.5">
+        <Label id="bulk-payment-method-label">Forma de pagamento</Label>
+        <PaymentMethodPicker value={method} onChange={setMethod} labelledBy="bulk-payment-method-label" />
+      </div>
+      {alreadySetCount > 0 && (
+        <label className="flex items-center gap-2 cursor-pointer" htmlFor="bulk-include-set">
+          <Checkbox id="bulk-include-set" checked={includeAlreadySet}
+            onCheckedChange={(checked) => setIncludeAlreadySet(checked === true)} />
+          <Label htmlFor="bulk-include-set" className="cursor-pointer" style={{ fontWeight: 400, color: "var(--muted-foreground)", fontSize: "0.8rem" }}>
+            {alreadySetCount === 1 ? "Substituir também a 1 que já tem forma de pagamento" : `Substituir também as ${alreadySetCount} que já têm forma de pagamento`}
+          </Label>
+        </label>
+      )}
+      <div className="flex gap-3 pt-1">
+        <Button type="button" variant="secondary" onClick={onClose} disabled={submitting} className="flex-1">
+          Cancelar
+        </Button>
+        <Button type="submit" disabled={submitting || !method || targets.length === 0} className="flex-1">
+          {submitting
+            ? "Salvando..."
+            : targets.length === 0
+              ? "Nenhuma transação"
+              : `Aplicar em ${targets.length} ${targets.length === 1 ? "transação" : "transações"}`}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 interface TransactionFormProps {
   initial?: Transaction;
   // Pré-preenche o formulário de uma NOVA transação com os valores de outra
@@ -171,6 +277,7 @@ interface SplitPartInput {
 
 function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, onAddSplit, onClose }: TransactionFormProps) {
   const { categories } = useFinance();
+  const { user } = useAuth();
   const source = initial ?? prefill;
   const [form, setForm] = useState({
     type: source?.type || "expense" as "income" | "expense",
@@ -180,6 +287,12 @@ function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, on
     date: source?.date || getTodayDateInput(),
     notes: source?.notes || "",
   });
+  // Editar/duplicar mantém a forma da transação de origem (inclusive "não
+  // informado"); um lançamento novo começa com a última forma usada nesta
+  // conta, que é quase sempre a mesma de novo.
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod | null>(
+    () => source ? (source.payment_method ?? null) : loadLastPaymentMethod(user?.id),
+  );
   const [submitting, setSubmitting] = useState(false);
   // Repetir e Dividir só fazem sentido criando uma transação do zero — editar
   // uma ocorrência existente ou duplicar não mexe em nenhum dos dois.
@@ -237,7 +350,9 @@ function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, on
           notes: form.notes || undefined,
           parts,
           mainCategoryId: splitMainCategoryId || null,
+          paymentMethod,
         });
+        saveLastPaymentMethod(user?.id, paymentMethod);
         toast.success("Transação dividida criada com sucesso!");
         onClose();
       } catch (err) {
@@ -267,7 +382,12 @@ function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, on
 
     setSubmitting(true);
     try {
-      const data = { ...form, amount };
+      // payment_method só entra no payload quando há algo a gravar: uma forma
+      // escolhida, ou uma edição que limpou a forma que a transação tinha.
+      // Sem isso, salvar mandaria a coluna sempre — e quebraria num banco em
+      // que a migração da coluna ainda não rodou.
+      const paymentFields = paymentMethod || initial?.payment_method ? { payment_method: paymentMethod } : {};
+      const data = { ...form, amount, ...paymentFields };
       if (initial) {
         await onUpdate({ ...data, id: initial.id });
       } else if (isRepeating) {
@@ -279,10 +399,12 @@ function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, on
           notes: data.notes || undefined,
           startDate: data.date,
           installmentsTotal,
+          paymentMethod,
         });
       } else {
         await onAdd(data);
       }
+      if (!initial) saveLastPaymentMethod(user?.id, paymentMethod);
       toast.success(
         initial ? "Transação atualizada com sucesso!" : isRepeating ? "Recorrência criada com sucesso!" : "Transação adicionada com sucesso!"
       );
@@ -388,6 +510,17 @@ function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, on
           </Select>
         </div>
       )}
+      <div className="space-y-1.5">
+        <Label id="tx-payment-method-label">
+          Forma de pagamento <span style={{ fontWeight: 400, color: "var(--muted-foreground)" }}>(opcional)</span>
+        </Label>
+        <PaymentMethodPicker value={paymentMethod} onChange={setPaymentMethod} labelledBy="tx-payment-method-label" />
+        {paymentMethod === "credit" && (
+          <p style={{ color: "var(--muted-foreground)", fontSize: "0.72rem" }}>
+            Pix no crédito também entra aqui — o dinheiro só sai quando a fatura é paga.
+          </p>
+        )}
+      </div>
       {canRepeat && (
         <label className="flex items-center gap-2 cursor-pointer" htmlFor="tx-split">
           <Checkbox id="tx-split" checked={isSplitting} disabled={repeatMode !== "none"}
@@ -514,7 +647,7 @@ function EditSplitGroupForm({ initial, onSave, onClose }: EditSplitGroupFormProp
 export function Transactions() {
   const {
     transactions, categories, recurringTransactions,
-    addTransaction, updateTransaction, deleteTransaction,
+    addTransaction, updateTransaction, deleteTransaction, setPaymentMethodBulk,
     addRecurringTransaction, cancelRecurringTransaction, addSplitTransaction, updateSplitGroup, deleteSplitGroup,
     loading,
   } = useFinance();
@@ -537,6 +670,7 @@ export function Transactions() {
   const [filterType, setFilterType] = useState<"all" | "income" | "expense">("all");
   const [filterCategory, setFilterCategory] = useState("all");
   const [filterMonth, setFilterMonth] = useState("all");
+  const [filterPayment, setFilterPayment] = useState<"all" | PaymentMethodKey>("all");
   // Intervalo de datas livre, independente do filtro de mês — dá pra auditar
   // qualquer período (ex: uma quinzena entre pagamentos), não só um mês
   // inteiro do calendário. Os dois filtros combinam (AND) se usados juntos.
@@ -577,6 +711,7 @@ export function Transactions() {
   const [showAdd, setShowAdd] = useState(false);
   useOpenAddFromNav(setShowAdd);
   const [showImport, setShowImport] = useState(false);
+  const [showBulkPayment, setShowBulkPayment] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [cancelingRecurringId, setCancelingRecurringId] = useState<string | null>(null);
   const { pendingIds: pendingDeleteIds, requestDelete: requestDeleteTransaction } = useUndoableDelete(deleteTransaction);
@@ -592,7 +727,7 @@ export function Transactions() {
     }
   }
 
-  const hasCustomFilters = search !== "" || filterType !== "all" || filterCategory !== "all" || filterMonth !== "all" || dateFrom !== "" || dateTo !== "";
+  const hasCustomFilters = search !== "" || filterType !== "all" || filterCategory !== "all" || filterMonth !== "all" || filterPayment !== "all" || dateFrom !== "" || dateTo !== "";
   const hasSplitTransactions = transactions.some(t => t.split_group_id);
 
   function clearFilters() {
@@ -600,6 +735,7 @@ export function Transactions() {
     setFilterType("all");
     setFilterCategory("all");
     setFilterMonth("all");
+    setFilterPayment("all");
     setDateFrom("");
     setDateTo("");
     setPage(1);
@@ -610,6 +746,7 @@ export function Transactions() {
     if (filterType !== "all" && t.type !== filterType) return false;
     if (filterCategory !== "all" && t.category !== filterCategory) return false;
     if (filterMonth !== "all" && !t.date.startsWith(filterMonth)) return false;
+    if (filterPayment !== "all" && paymentKeyOf(t) !== filterPayment) return false;
     if (dateFrom && t.date < dateFrom) return false;
     if (dateTo && t.date > dateTo) return false;
     if (search && !t.description.toLowerCase().includes(search.toLowerCase())) return false;
@@ -631,6 +768,10 @@ export function Transactions() {
   const totalPages = pageSize === "all" ? 1 : Math.max(1, Math.ceil(rows.length / pageSize));
   const pagedRows = pageSize === "all" ? rows : rows.slice((page - 1) * pageSize, page * pageSize);
   const months = getDistinctMonths(transactions).reverse();
+  // Soma do que está filtrado — responde direto "quanto gastei no Pix em
+  // novembro" escolhendo os dois filtros, sem precisar ir pros gráficos.
+  const filteredExpense = filtered.filter(t => t.type === "expense").reduce((sum, t) => sum + t.amount, 0);
+  const filteredIncome = filtered.filter(t => t.type === "income").reduce((sum, t) => sum + t.amount, 0);
 
   // Card de uma transação avulsa na lista mobile — também usado pra cada
   // parte de um grupo dividido quando expandido (`indented`), então o visual
@@ -658,6 +799,7 @@ export function Transactions() {
                 style={{ background: cat ? `${cat.color}20` : "var(--secondary)", color: cat?.color || "var(--muted-foreground)" }}>
                 {cat?.name}
               </span>
+              <PaymentMethodBadge method={tx.payment_method} size="sm" />
               {recurringBadge && (
                 <span className="px-1.5 py-0.5 rounded-full text-xs" style={{ background: "rgba(var(--primary-rgb),0.14)", color: "var(--primary)" }}>
                   {recurringBadge}
@@ -734,6 +876,7 @@ export function Transactions() {
                 <span className="px-1.5 py-0.5 rounded-full text-xs whitespace-nowrap" style={{ background: "rgba(var(--primary-rgb),0.14)", color: "var(--primary)" }}>
                   <span className="hidden sm:inline">Dividida em </span>{parts.length} categorias
                 </span>
+                <PaymentMethodBadge method={commonPaymentMethod(parts)} size="sm" />
                 <span style={{ color: "var(--muted-foreground)", fontSize: "0.7rem" }}>
                   {toLocalDate(first.date).toLocaleDateString("pt-BR")}
                 </span>
@@ -806,6 +949,7 @@ export function Transactions() {
             <span className="px-2 py-1 rounded-full text-xs" style={{ background: cat ? `${cat.color}20` : "var(--secondary)", color: cat?.color || "var(--muted-foreground)" }}>
               {cat?.name || "-"}
             </span>
+            <PaymentMethodBadge method={tx.payment_method} />
             {recurringBadge && (
               <span className="px-2 py-1 rounded-full text-xs" style={{ background: "rgba(var(--primary-rgb),0.14)", color: "var(--primary)" }}>
                 {recurringBadge}
@@ -891,6 +1035,7 @@ export function Transactions() {
               <span className="px-2 py-1 rounded-full text-xs" style={{ background: "rgba(var(--primary-rgb),0.14)", color: "var(--primary)" }}>
                 Dividida em {parts.length} categorias
               </span>
+              <PaymentMethodBadge method={commonPaymentMethod(parts)} />
             </div>
           </td>
           <td style={{ padding: "12px 16px", color: "var(--muted-foreground)", fontSize: "0.8rem", whiteSpace: "nowrap" }}>
@@ -935,9 +1080,21 @@ export function Transactions() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 style={{ fontSize: "clamp(1.2rem,4vw,1.5rem)", fontWeight: 700, color: "var(--foreground)" }}>Transações</h1>
-          <p style={{ color: "var(--muted-foreground)", fontSize: "0.875rem" }}>{filtered.length} registros encontrados</p>
+          <p style={{ color: "var(--muted-foreground)", fontSize: "0.875rem" }}>
+            {filtered.length} registros encontrados
+            {hasCustomFilters && filtered.length > 0 && (
+              <>
+                {filteredExpense > 0 && <> · gastos <span style={{ color: "var(--red)", fontFamily: "var(--font-mono)" }}>{formatCurrency(filteredExpense)}</span></>}
+                {filteredIncome > 0 && <> · receitas <span style={{ color: "var(--success)", fontFamily: "var(--font-mono)" }}>{formatCurrency(filteredIncome)}</span></>}
+              </>
+            )}
+          </p>
         </div>
-        <div className="flex gap-2 w-full sm:w-auto">
+        <div className="flex flex-wrap gap-2 w-full sm:w-auto">
+          <Button variant="secondary" onClick={() => setShowBulkPayment(true)} disabled={filtered.length === 0}
+            title="Definir a forma de pagamento de várias transações de uma vez" className="flex-1 sm:flex-none">
+            <Wallet size={16} /> Forma em lote
+          </Button>
           <Button variant="secondary" onClick={() => setShowImport(true)} className="flex-1 sm:flex-none">
             <Upload size={16} /> Importar
           </Button>
@@ -961,7 +1118,7 @@ export function Transactions() {
           />
         </div>
         {/* Filter selects */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
           <Select value={filterType} onValueChange={(value) => { setFilterType(value as "all" | "income" | "expense"); setPage(1); }}>
             <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
             <SelectContent>
@@ -984,6 +1141,14 @@ export function Transactions() {
               {months.map(m => (
                 <SelectItem key={m} value={m}>{getMonthName(m)}</SelectItem>
               ))}
+            </SelectContent>
+          </Select>
+          <Select value={filterPayment} onValueChange={(value) => { setFilterPayment(value as "all" | PaymentMethodKey); setPage(1); }}>
+            <SelectTrigger className="w-full" aria-label="Filtrar por forma de pagamento"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">Todas as formas</SelectItem>
+              {PAYMENT_METHODS.map(m => <SelectItem key={m.id} value={m.id}>{m.icon} {m.label}</SelectItem>)}
+              <SelectItem value={UNSPECIFIED_PAYMENT_METHOD}>{UNSPECIFIED_PAYMENT_METHOD_INFO.label}</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -1135,6 +1300,12 @@ export function Transactions() {
       <Modal open={editingTx !== null} onClose={() => setEditingTx(null)} title="Editar Transação">
         {editingTx && (
           <TransactionForm initial={editingTx} onAdd={addTransaction} onUpdate={updateTransaction} onAddRecurring={addRecurringTransaction} onAddSplit={addSplitTransaction} onClose={() => setEditingTx(null)} />
+        )}
+      </Modal>
+
+      <Modal open={showBulkPayment} onClose={() => setShowBulkPayment(false)} title="Forma de pagamento em lote">
+        {showBulkPayment && (
+          <BulkPaymentMethodForm transactions={filtered} onApply={setPaymentMethodBulk} onClose={() => setShowBulkPayment(false)} />
         )}
       </Modal>
 
