@@ -51,6 +51,7 @@
     "lucide-react": "0.487.0",
     "motion": "12.23.24",
     "next-themes": "0.4.6",
+    "pdfjs-dist": "^6.5.438",
     "react-day-picker": "8.10.1",
     "react-hook-form": "7.55.0",
     "react-resizable-panels": "2.1.7",
