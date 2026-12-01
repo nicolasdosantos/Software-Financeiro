@@ -53,6 +53,7 @@ const Planning = lazyPage(() => import("./components/Planning").then((m) => ({ d
 const Cards = lazyPage(() => import("./components/Cards").then((m) => ({ default: m.Cards })));
 const Investments = lazyPage(() => import("./components/Investments").then((m) => ({ default: m.Investments })));
 const Profile = lazyPage(() => import("./components/Profile").then((m) => ({ default: m.Profile })));
+const QuickAdd = lazyPage(() => import("./pages/QuickAdd").then((m) => ({ default: m.QuickAdd })));
 const Reports = lazyPage(() => import("./components/Reports").then((m) => ({ default: m.Reports })));
 
 function RouteFallback() {
@@ -95,6 +96,9 @@ export default function App() {
                   ROTAS PROTEGIDAS
               ========================= */}
               <Route element={<ProtectedRoute />}>
+                {/* Lançamento rápido: tela própria, sem menu (fora do
+                    MainLayout), aberta pelos atalhos do app instalado. */}
+                <Route path="/lancar" element={<QuickAdd />} />
                 <Route element={<MainLayout />}>
                   <Route path="/home" element={<Dashboard />} />
                   <Route path="/dashboard" element={<Dashboard />} />

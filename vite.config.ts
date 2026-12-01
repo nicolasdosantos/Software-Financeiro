@@ -35,6 +35,27 @@ export default defineConfig({
           { src: 'pwa-512.png', sizes: '512x512', type: 'image/png' },
           { src: 'pwa-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
         ],
+        // Atalhos do app instalado: no Android, segurar o ícone do Nexo mostra
+        // estas opções (e dá pra arrastar cada uma pra tela inicial como um
+        // ícone próprio). Abrem direto a tela de lançamento rápido (/lancar),
+        // sem passar pelo Dashboard. Mudou algo aqui? O Android só relê o
+        // manifest de tempos em tempos, ou reinstalando o app.
+        shortcuts: [
+          {
+            name: 'Nova despesa',
+            short_name: 'Despesa',
+            description: 'Lançar uma despesa rapidinho',
+            url: '/lancar?tipo=despesa',
+            icons: [{ src: 'pwa-192.png', sizes: '192x192', type: 'image/png' }],
+          },
+          {
+            name: 'Nova receita',
+            short_name: 'Receita',
+            description: 'Lançar uma receita rapidinho',
+            url: '/lancar?tipo=receita',
+            icons: [{ src: 'pwa-192.png', sizes: '192x192', type: 'image/png' }],
+          },
+        ],
       },
     }),
   ],
