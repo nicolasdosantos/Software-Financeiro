@@ -27,6 +27,7 @@ const Categories = lazy(() => import("./components/Categories").then((m) => ({ d
 const Charts = lazy(() => import("./components/Charts").then((m) => ({ default: m.Charts })));
 const Goals = lazy(() => import("./components/Goals").then((m) => ({ default: m.Goals })));
 const Planning = lazy(() => import("./components/Planning").then((m) => ({ default: m.Planning })));
+const Cards = lazy(() => import("./components/Cards").then((m) => ({ default: m.Cards })));
 const Investments = lazy(() => import("./components/Investments").then((m) => ({ default: m.Investments })));
 const Profile = lazy(() => import("./components/Profile").then((m) => ({ default: m.Profile })));
 const Reports = lazy(() => import("./components/Reports").then((m) => ({ default: m.Reports })));
@@ -79,6 +80,7 @@ export default function App() {
                   <Route path="/graficos" element={<Charts />} />
                   <Route path="/metas" element={<Goals />} />
                   <Route path="/planejamento" element={<Planning />} />
+                  <Route path="/cartoes" element={<Cards />} />
                   <Route path="/investimentos" element={<Investments />} />
                   <Route path="/perfil" element={<Profile />} />
                   <Route path="/relatorios" element={<Reports />} />

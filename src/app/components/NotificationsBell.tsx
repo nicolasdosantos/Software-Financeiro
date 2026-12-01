@@ -9,6 +9,7 @@ const KIND_STYLE: Record<string, string> = {
   goalUpdate: "border-l-[var(--success)]",
   weeklyReport: "border-l-[var(--primary)]",
   monthlyBalance: "border-l-[var(--primary)]",
+  invoiceDue: "border-l-[var(--red)]",
 };
 
 interface NotificationsBellProps {

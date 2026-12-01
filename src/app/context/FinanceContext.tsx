@@ -4,6 +4,8 @@ import { toast } from "sonner";
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "./AuthContext";
 import type { PaymentMethod } from "../../lib/paymentMethods";
+import { getInvoiceMonthForDate } from "../../lib/cards";
+import type { Card, InvoicePayment } from "../../lib/cards";
 
 export type TransactionType = "income" | "expense";
 
@@ -32,6 +34,12 @@ export interface Transaction {
   /** Como foi paga (Pix, crédito, débito...). null = não informado — o valor
    * de toda transação lançada antes desse campo existir. */
   payment_method?: PaymentMethod | null;
+  /** Cartão de crédito da compra (só quando payment_method = "credit"). */
+  card_id?: string | null;
+  /** Fatura em que a compra entra ("YYYY-MM" do vencimento). Calculada pelo
+   * dia de fechamento do cartão na hora de salvar, mas editável — ver
+   * src/lib/cards.ts. */
+  invoice_month?: string | null;
 }
 
 export interface SplitPart {
@@ -59,6 +67,9 @@ export interface NewSplitTransaction {
   mainCategoryId?: string | null;
   /** Uma compra só = uma forma de pagamento só: vale igual pra todas as partes. */
   paymentMethod?: PaymentMethod | null;
+  /** Cartão e fatura (só no crédito) — também iguais em todas as partes. */
+  cardId?: string | null;
+  invoiceMonth?: string | null;
 }
 
 /** null = recorrente indefinida (repete todo mês até ser cancelada);
@@ -76,6 +87,8 @@ export interface RecurringTransaction {
   active: boolean;
   /** Repassada a cada ocorrência gerada pela série. null = não informado. */
   paymentMethod: PaymentMethod | null;
+  /** Cartão de crédito da série; cada ocorrência cai na fatura da sua data. */
+  cardId: string | null;
 }
 
 export interface Category {
@@ -135,6 +148,7 @@ export interface NewRecurringTransaction {
   /** null/undefined = recorrente indefinida; N (>1) = parcelado em N vezes. */
   installmentsTotal?: number | null;
   paymentMethod?: PaymentMethod | null;
+  cardId?: string | null;
 }
 
 interface FinanceContextType {
@@ -144,6 +158,8 @@ interface FinanceContextType {
   investments: Investment[];
   budgets: Budget[];
   recurringTransactions: RecurringTransaction[];
+  cards: Card[];
+  invoicePayments: InvoicePayment[];
   loading: boolean;
   addTransaction: (t: Omit<Transaction, "id">) => Promise<void>;
   addTransactionsBulk: (t: Omit<Transaction, "id">[]) => Promise<void>;
@@ -152,6 +168,16 @@ interface FinanceContextType {
   /** Define a mesma forma de pagamento em várias transações de uma vez (ex:
    * preencher as antigas, que ficaram como "não informado"). */
   setPaymentMethodBulk: (ids: string[], method: PaymentMethod | null) => Promise<void>;
+  /** Liga várias transações a um cartão de uma vez (marcando-as como
+   * crédito), cada uma na fatura calculada pela sua data. */
+  setCardBulk: (ids: string[], cardId: string) => Promise<void>;
+  addCard: (c: Omit<Card, "id">) => Promise<void>;
+  updateCard: (c: Card) => Promise<void>;
+  /** As compras do cartão continuam existindo — só deixam de estar ligadas
+   * a ele. Os pagamentos de fatura do cartão são apagados junto. */
+  deleteCard: (id: string) => Promise<void>;
+  addInvoicePayment: (p: Omit<InvoicePayment, "id">) => Promise<void>;
+  deleteInvoicePayment: (id: string) => Promise<void>;
   addRecurringTransaction: (r: NewRecurringTransaction) => Promise<void>;
   cancelRecurringTransaction: (id: string) => Promise<void>;
   addSplitTransaction: (s: NewSplitTransaction) => Promise<void>;
@@ -221,6 +247,23 @@ type RecurringTransactionRow = {
   last_generated_date: string;
   active: boolean;
   payment_method: PaymentMethod | null;
+  card_id: string | null;
+};
+type CardRow = {
+  id: string;
+  name: string;
+  color: string;
+  limit_amount: number | null;
+  closing_day: number;
+  due_day: number;
+};
+type InvoicePaymentRow = {
+  id: string;
+  card_id: string;
+  invoice_month: string;
+  amount: number;
+  paid_at: string;
+  notes: string | null;
 };
 
 const DEFAULT_CATEGORIES: Category[] = [
@@ -536,6 +579,52 @@ function paymentMethodColumn(method: PaymentMethod | null | undefined): { paymen
   return method ? { payment_method: method } : {};
 }
 
+/**
+ * Campos de cartão pra um insert: card_id + invoice_month (a fatura dada, ou
+ * a calculada pela data e pelos dias do cartão). Mesma ideia de
+ * paymentMethodColumn: sem cartão, as colunas ficam de fora do insert.
+ */
+function cardColumns(
+  cards: Card[],
+  cardId: string | null | undefined,
+  date: string,
+  invoiceMonth?: string | null,
+): { card_id?: string; invoice_month?: string } {
+  if (!cardId) return {};
+  const card = cards.find((c) => c.id === cardId);
+  if (!card) return {};
+  return { card_id: card.id, invoice_month: invoiceMonth || getInvoiceMonthForDate(date, card.closingDay, card.dueDay) };
+}
+
+function mapCard(row: CardRow): Card {
+  return {
+    id: row.id,
+    name: row.name,
+    color: row.color,
+    limit: row.limit_amount === null ? null : Number(row.limit_amount),
+    closingDay: row.closing_day,
+    dueDay: row.due_day,
+  };
+}
+
+function mapInvoicePayment(row: InvoicePaymentRow): InvoicePayment {
+  return {
+    id: row.id,
+    cardId: row.card_id,
+    invoiceMonth: row.invoice_month,
+    amount: Number(row.amount),
+    paidAt: row.paid_at,
+    notes: row.notes ?? undefined,
+  };
+}
+
+/** Erro de "tabela não existe" do PostgREST/Postgres — usado pra não
+ * mostrar erro de carregamento das tabelas de cartão num banco em que a
+ * migração delas ainda não rodou (o app funciona normal, só sem cartões). */
+function isMissingTableError(error: { code?: string } | null): boolean {
+  return error?.code === "PGRST205" || error?.code === "42P01";
+}
+
 function mapRecurringTransaction(row: RecurringTransactionRow): RecurringTransaction {
   return {
     id: row.id,
@@ -550,6 +639,7 @@ function mapRecurringTransaction(row: RecurringTransactionRow): RecurringTransac
     active: row.active,
     // `?? null`: linhas lidas antes da migração rodar não trazem a coluna.
     paymentMethod: row.payment_method ?? null,
+    cardId: row.card_id ?? null,
   };
 }
 
@@ -597,6 +687,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [investments, setInvestments] = useState<Investment[]>([]);
   const [budgets, setBudgets] = useState<Budget[]>([]);
   const [recurringTransactions, setRecurringTransactions] = useState<RecurringTransaction[]>([]);
+  const [cards, setCards] = useState<Card[]>([]);
+  const [invoicePayments, setInvoicePayments] = useState<InvoicePayment[]>([]);
   const [loading, setLoading] = useState(true);
   // Mês selecionado globalmente pelo usuário no seletor da navbar — começa
   // no mês-calendário de hoje, mas pode ser trocado livremente. Dashboard,
@@ -663,6 +755,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     authUser: User,
     recurring: RecurringTransaction[],
     loadedTransactions: Transaction[],
+    loadedCards: Card[],
   ): Promise<{ transactions: Transaction[]; recurring: RecurringTransaction[] }> => {
     const today = getTodayDateInput();
     let nextTransactions = loadedTransactions;
@@ -687,6 +780,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         notes: series.notes,
         recurring_id: series.id,
         ...paymentMethodColumn(series.paymentMethod),
+        ...cardColumns(loadedCards, series.cardId, addMonths(series.lastGeneratedDate, i + 1)),
         user_id: authUser.id,
       }));
 
@@ -728,6 +822,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         setInvestments([]);
         setBudgets([]);
         setRecurringTransactions([]);
+        setCards([]);
+        setInvoicePayments([]);
         return;
       }
 
@@ -738,6 +834,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         investmentsResult,
         budgetsResult,
         recurringResult,
+        cardsResult,
+        invoicePaymentsResult,
       ] = await Promise.all([
         supabase.from("transactions").select("*").eq("user_id", authUser.id).order("date", { ascending: false }),
         supabase.from("categories").select("*").eq("user_id", authUser.id).order("name", { ascending: true }),
@@ -745,6 +843,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         supabase.from("investments").select("*").eq("user_id", authUser.id).order("start_date", { ascending: false }),
         supabase.from("budgets").select("category_id, limit_amount, month, rollover_since").eq("user_id", authUser.id),
         supabase.from("recurring_transactions").select("*").eq("user_id", authUser.id),
+        supabase.from("cards").select("*").eq("user_id", authUser.id).order("name", { ascending: true }),
+        supabase.from("card_invoice_payments").select("*").eq("user_id", authUser.id).order("paid_at", { ascending: false }),
       ]);
 
       const failures: string[] = [];
@@ -754,6 +854,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       if (investmentsResult.error) { console.error("Erro ao carregar investimentos:", investmentsResult.error); failures.push("investimentos"); }
       if (budgetsResult.error) { console.error("Erro ao carregar orçamentos:", budgetsResult.error); failures.push("orçamentos"); }
       if (recurringResult.error) { console.error("Erro ao carregar transações recorrentes:", recurringResult.error); failures.push("transações recorrentes"); }
+      if (cardsResult.error && !isMissingTableError(cardsResult.error)) { console.error("Erro ao carregar cartões:", cardsResult.error); failures.push("cartões"); }
+      if (invoicePaymentsResult.error && !isMissingTableError(invoicePaymentsResult.error)) { console.error("Erro ao carregar pagamentos de fatura:", invoicePaymentsResult.error); failures.push("pagamentos de fatura"); }
 
       if (failures.length > 0) {
         toast.error(`Não foi possível carregar: ${failures.join(", ")}. Tente recarregar a página.`);
@@ -762,10 +864,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       const userCategories = await ensureDefaultCategories(authUser, (categoriesResult.data ?? []) as Category[]);
       const loadedRecurring = ((recurringResult.data ?? []) as RecurringTransactionRow[]).map(mapRecurringTransaction);
       const loadedTransactions = (transactionsResult.data ?? []) as Transaction[];
+      const loadedCards = ((cardsResult.data ?? []) as CardRow[]).map(mapCard);
 
       const { transactions: finalTransactions, recurring: finalRecurring } = recurringResult.error
         ? { transactions: loadedTransactions, recurring: loadedRecurring }
-        : await catchUpRecurringTransactions(authUser, loadedRecurring, loadedTransactions);
+        : await catchUpRecurringTransactions(authUser, loadedRecurring, loadedTransactions, loadedCards);
 
       setTransactions(finalTransactions);
       setCategories(userCategories);
@@ -773,6 +876,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       setInvestments(((investmentsResult.data ?? []) as InvestmentRow[]).map(mapInvestment));
       setBudgets(((budgetsResult.data ?? []) as BudgetRow[]).map(mapBudget));
       setRecurringTransactions(finalRecurring);
+      setCards(loadedCards);
+      setInvoicePayments(((invoicePaymentsResult.data ?? []) as InvoicePaymentRow[]).map(mapInvoicePayment));
     } catch (err) {
       console.error("Erro inesperado ao carregar dados financeiros:", err);
       toast.error("Não foi possível carregar seus dados. Verifique sua conexão e tente novamente.");
@@ -801,6 +906,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     investments,
     budgets,
     recurringTransactions,
+    cards,
+    invoicePayments,
     loading,
     currentMonth,
     setCurrentMonth,
@@ -910,6 +1017,152 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       setTransactions((prev) => prev.map((t) => updated.has(t.id) ? { ...t, payment_method: method } : t));
     },
 
+    setCardBulk: async (ids, cardId) => {
+      if (ids.length === 0) return;
+      const user = await requireUser();
+      const card = cards.find((c) => c.id === cardId);
+      if (!card) throw new Error("Cartão não encontrado");
+
+      // Cada transação vai pra fatura da sua própria data, então o update é
+      // agrupado por fatura (um update por fatura, em lotes de ids).
+      const idSet = new Set(ids);
+      const byInvoice = new Map<string, string[]>();
+      for (const t of transactions) {
+        if (!idSet.has(t.id)) continue;
+        const month = getInvoiceMonthForDate(t.date, card.closingDay, card.dueDay);
+        byInvoice.set(month, [...(byInvoice.get(month) ?? []), t.id]);
+      }
+
+      const BATCH_SIZE = 100;
+      const invoiceOf = new Map<string, string>();
+      try {
+        for (const [month, monthIds] of byInvoice) {
+          for (let i = 0; i < monthIds.length; i += BATCH_SIZE) {
+            const batch = monthIds.slice(i, i + BATCH_SIZE);
+            const { error } = await supabase
+              .from("transactions")
+              .update({ payment_method: "credit", card_id: card.id, invoice_month: month })
+              .in("id", batch)
+              .eq("user_id", user.id);
+            if (error) throw error;
+            batch.forEach((id) => invoiceOf.set(id, month));
+          }
+        }
+      } catch (error) {
+        console.error("Erro ao ligar transações ao cartão:", error);
+        toast.error(invoiceOf.size > 0
+          ? `Só ${invoiceOf.size} de ${ids.length} transações foram ligadas ao cartão. Tente de novo para as restantes.`
+          : "Não foi possível ligar as transações ao cartão.");
+        throw error;
+      } finally {
+        setTransactions((prev) => prev.map((t) => invoiceOf.has(t.id)
+          ? { ...t, payment_method: "credit", card_id: card.id, invoice_month: invoiceOf.get(t.id) }
+          : t));
+      }
+    },
+
+    addCard: async (card) => {
+      const user = await requireUser();
+      const { data, error } = await supabase
+        .from("cards")
+        .insert({
+          user_id: user.id,
+          name: card.name,
+          color: card.color,
+          limit_amount: card.limit,
+          closing_day: card.closingDay,
+          due_day: card.dueDay,
+        })
+        .select("*")
+        .single();
+
+      if (error) {
+        console.error("Erro ao adicionar cartão:", error);
+        toast.error("Não foi possível adicionar o cartão.");
+        throw error;
+      }
+
+      setCards((prev) => [...prev, mapCard(data as CardRow)].sort((a, b) => a.name.localeCompare(b.name)));
+    },
+
+    updateCard: async (card) => {
+      const user = await requireUser();
+      const { error } = await supabase
+        .from("cards")
+        .update({
+          name: card.name,
+          color: card.color,
+          limit_amount: card.limit,
+          closing_day: card.closingDay,
+          due_day: card.dueDay,
+        })
+        .eq("id", card.id)
+        .eq("user_id", user.id);
+
+      if (error) {
+        console.error("Erro ao atualizar cartão:", error);
+        toast.error("Não foi possível salvar as alterações do cartão.");
+        throw error;
+      }
+
+      setCards((prev) => prev.map((c) => c.id === card.id ? card : c));
+    },
+
+    deleteCard: async (id) => {
+      const user = await requireUser();
+      const { error } = await supabase.from("cards").delete().eq("id", id).eq("user_id", user.id);
+
+      if (error) {
+        console.error("Erro ao excluir cartão:", error);
+        toast.error("Não foi possível excluir o cartão.");
+        throw error;
+      }
+
+      // Espelha o que o banco faz: on delete set null (card_id) nas compras e
+      // recorrências, on delete cascade nos pagamentos de fatura.
+      setCards((prev) => prev.filter((c) => c.id !== id));
+      setInvoicePayments((prev) => prev.filter((p) => p.cardId !== id));
+      setTransactions((prev) => prev.map((t) => t.card_id === id ? { ...t, card_id: null } : t));
+      setRecurringTransactions((prev) => prev.map((r) => r.cardId === id ? { ...r, cardId: null } : r));
+    },
+
+    addInvoicePayment: async (payment) => {
+      const user = await requireUser();
+      const { data, error } = await supabase
+        .from("card_invoice_payments")
+        .insert({
+          user_id: user.id,
+          card_id: payment.cardId,
+          invoice_month: payment.invoiceMonth,
+          amount: payment.amount,
+          paid_at: payment.paidAt,
+          notes: payment.notes || null,
+        })
+        .select("*")
+        .single();
+
+      if (error) {
+        console.error("Erro ao registrar pagamento de fatura:", error);
+        toast.error("Não foi possível registrar o pagamento da fatura.");
+        throw error;
+      }
+
+      setInvoicePayments((prev) => [mapInvoicePayment(data as InvoicePaymentRow), ...prev]);
+    },
+
+    deleteInvoicePayment: async (id) => {
+      const user = await requireUser();
+      const { error } = await supabase.from("card_invoice_payments").delete().eq("id", id).eq("user_id", user.id);
+
+      if (error) {
+        console.error("Erro ao excluir pagamento de fatura:", error);
+        toast.error("Não foi possível excluir o pagamento.");
+        throw error;
+      }
+
+      setInvoicePayments((prev) => prev.filter((p) => p.id !== id));
+    },
+
     addRecurringTransaction: async (input) => {
       const user = await requireUser();
 
@@ -936,6 +1189,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           last_generated_date: lastDate,
           active: installmentsTotal === null,
           ...paymentMethodColumn(input.paymentMethod),
+          ...(input.cardId ? { card_id: input.cardId } : {}),
         })
         .select("*")
         .single();
@@ -958,6 +1212,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         recurring_id: series.id,
         installment_number: installmentsTotal ? i + 1 : null,
         ...paymentMethodColumn(input.paymentMethod),
+        ...cardColumns(cards, input.cardId, addMonths(input.startDate, i)),
         user_id: user.id,
       }));
 
@@ -1018,6 +1273,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         split_group_id: splitGroupId,
         split_main_category: input.mainCategoryId || null,
         ...paymentMethodColumn(input.paymentMethod),
+        ...cardColumns(cards, input.cardId, input.date, input.invoiceMonth),
         user_id: user.id,
       }));
 
@@ -1336,6 +1592,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     loading,
     transactions,
     recurringTransactions,
+    cards,
+    invoicePayments,
   ]);
 
   return (
