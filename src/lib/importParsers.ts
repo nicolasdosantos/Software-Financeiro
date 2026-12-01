@@ -6,6 +6,13 @@ export interface ParsedTransaction {
   description: string;
   amount: number; // sempre positivo — o sinal já virou `type`
   type: TransactionType;
+  /** Já conhecida pelo próprio layout do extrato (ex: "Pix - Enviado" no
+   * Banco do Brasil). Ausente = a prévia tenta adivinhar pela descrição. */
+  paymentMethod?: PaymentMethod | null;
+  /** Data em que o banco lançou na conta, quando é diferente de `date` (a
+   * compra no cartão de sábado só entra na segunda). Serve pra também
+   * reconhecer como duplicata algo que o usuário lançou à mão nessa data. */
+  postedDate?: string;
 }
 
 /**
@@ -36,10 +43,19 @@ export function parseAmount(raw: string): number {
   return isNegative ? -value : value;
 }
 
-/** Tenta reconhecer "YYYY-MM-DD", "YYYY/MM/DD" ou "DD/MM/YYYY" (com "-" ou
- * "/"). Retorna null se não reconhecer o formato. */
+/** Tenta reconhecer "YYYY-MM-DD", "YYYY/MM/DD", "DD/MM/YYYY" (com "-" ou
+ * "/") ou o número de série de data do Excel (dias desde 30/12/1899 — é como
+ * uma célula de data chega de um .xlsx). Retorna null se não reconhecer. */
 export function parseFlexibleDate(raw: string): string | null {
   const s = raw.trim();
+
+  // Série do Excel: só a faixa ~1954-2119, pra um número qualquer que caiu
+  // na coluna errada não virar uma data absurda.
+  if (/^\d{5}$/.test(s)) {
+    const serial = Number(s);
+    if (serial < 20000 || serial > 80000) return null;
+    return new Date(Date.UTC(1899, 11, 30) + serial * 86_400_000).toISOString().slice(0, 10);
+  }
 
   let m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
   if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
@@ -157,7 +173,7 @@ const DATE_KEYWORDS = ["data", "date", "dt"];
 const DESCRIPTION_KEYWORDS = ["descri", "histor", "memo", "detalhe", "lancamento", "lançamento", "title"];
 const AMOUNT_KEYWORDS = ["valor", "amount", "value", "montante"];
 
-function stripAccents(s: string): string {
+export function stripAccents(s: string): string {
   return s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 }
 
@@ -220,7 +236,7 @@ const PAYMENT_METHOD_RULES: { method: PaymentMethod; pattern: RegExp }[] = [
   { method: "cash", pattern: /\bSAQUE\b/ },
   { method: "transfer", pattern: /\bTED\b|\bDOC\b|\bTRANSF/ },
   { method: "credit", pattern: /\bCOMPRA (NO |COM )?(CARTAO )?(DE )?CREDITO\b|\bCARTAO DE CREDITO\b/ },
-  { method: "debit", pattern: /\bCOMPRA (NO |COM )?(CARTAO )?(DE )?DEBITO\b|\bCARTAO DE DEBITO\b|\bDEBITO VISA\b|\bELO DEBITO\b|\bVISA ELECTRON\b|\bMAESTRO\b|\bCOMPRA CARTAO\b/ },
+  { method: "debit", pattern: /\bCOMPRA (NO |COM )?(CARTAO )?(DE )?DEBITO\b|\bCARTAO DE DEBITO\b|\bDEBITO VISA\b|\bELO DEBITO\b|\bVISA ELECTRON\b|\bMAESTRO\b|\bCOMPRA (COM )?CARTAO\b/ },
 ];
 
 /**

@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { toast } from "sonner";
-import { Upload, AlertTriangle } from "lucide-react";
+import { Upload, AlertTriangle, CheckCircle2, Sparkles } from "lucide-react";
 import { useFinance, formatCurrency, toLocalDate } from "../context/FinanceContext";
 import {
   parseOfx, parseCsv, guessColumnMapping, buildTransactionsFromCsv, guessPaymentMethod,
@@ -9,6 +9,11 @@ import {
 import { isPaymentMethod, PAYMENT_METHODS } from "../../lib/paymentMethods";
 import type { PaymentMethod } from "../../lib/paymentMethods";
 import type { ParsedTransaction, CsvColumnMapping, ParsedCsv } from "../../lib/importParsers";
+import { readXlsxRows } from "../../lib/xlsxReader";
+import { detectStatementProfile, reconciliationGap } from "../../lib/statementProfiles";
+import type { StatementBalances } from "../../lib/statementProfiles";
+import { buildCategoryHistory, findDuplicates, merchantKey, suggestCategory } from "../../lib/importSuggestions";
+import type { SuggestionSource } from "../../lib/importSuggestions";
 import { Modal } from "./shared/Modal";
 import { Button } from "./ui/button";
 import { Label } from "./ui/label";
@@ -26,8 +31,29 @@ type Step = "upload" | "mapping" | "preview";
  * não aceita string vazia como valor de item. */
 const NO_PAYMENT_METHOD = "none";
 
+/** Extrato de um mês tem poucos KB; acima disso é arquivo errado (ou
+ * malicioso) e nem vale ler pra memória. */
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+
+const SOURCE_LABEL: Record<SuggestionSource, string | null> = {
+  history: "pelo seu histórico",
+  keyword: "sugerida",
+  fallback: null,
+};
+
+/** O que se sabe do extrato como um todo (quando o layout é reconhecido). */
+interface StatementInfo {
+  bankName: string;
+  balances: StatementBalances | null;
+  /** Calculado sobre o que foi LIDO do arquivo, não sobre a prévia editada
+   * (trocar o tipo de uma linha na prévia não é erro de leitura). */
+  balanceGap: number | null;
+}
+
 interface PreviewRow extends ParsedTransaction {
   categoryId: string;
+  /** De onde veio a categoria; null depois que o usuário escolheu à mão. */
+  categorySource: SuggestionSource | null;
   /** Sugerida pela descrição (guessPaymentMethod), editável na prévia. */
   paymentMethod: PaymentMethod | null;
   include: boolean;
@@ -47,10 +73,14 @@ const MAPPING_FIELDS: { key: keyof CsvColumnMapping; label: string }[] = [
  * reconhecido e lido automaticamente, sem precisar de nenhuma configuração —
  * CSV varia demais de banco pra banco, então pede pra confirmar/corrigir
  * qual coluna é qual antes de importar (com um palpite já preenchido).
- * Antes de importar de fato, mostra uma prévia de tudo — com categoria e
- * tipo editáveis por linha, e possíveis duplicatas (mesma data/tipo/valor de
- * algo que já existe) já desmarcadas por padrão, mas incluíveis se o usuário
- * quiser mesmo assim.
+ * .xlsx também é aceito (é o que o app do Banco do Brasil exporta), e
+ * layouts de banco conhecidos (ver statementProfiles) pulam o mapeamento de
+ * colunas e ainda conferem o saldo inicial/final do extrato.
+ * Antes de importar de fato, mostra uma prévia de tudo — com categoria (já
+ * sugerida pelo histórico do usuário ou por palavra-chave) e tipo editáveis
+ * por linha, e possíveis duplicatas (mesma data/tipo/valor de algo que já
+ * existe) já desmarcadas por padrão, mas incluíveis se o usuário quiser
+ * mesmo assim.
  */
 export function ImportTransactionsModal({ open, onClose }: ImportTransactionsModalProps) {
   const { categories, transactions, addTransactionsBulk } = useFinance();
@@ -60,6 +90,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
   const [csvData, setCsvData] = useState<ParsedCsv | null>(null);
   const [mapping, setMapping] = useState<CsvColumnMapping>({ dateCol: -1, descCol: -1, amountCol: -1 });
   const [previewRows, setPreviewRows] = useState<PreviewRow[]>([]);
+  const [statementInfo, setStatementInfo] = useState<StatementInfo | null>(null);
   const [importing, setImporting] = useState(false);
 
   function reset() {
@@ -68,6 +99,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
     setCsvData(null);
     setMapping({ dateCol: -1, descCol: -1, amountCol: -1 });
     setPreviewRows([]);
+    setStatementInfo(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
   }
 
@@ -76,25 +108,69 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
     onClose();
   }
 
-  function isDuplicateOf(parsed: ParsedTransaction): boolean {
-    return transactions.some(t =>
-      t.date === parsed.date && t.type === parsed.type && Math.abs(t.amount - parsed.amount) < 0.005
-    );
-  }
-
   function buildPreview(parsed: ParsedTransaction[]) {
-    const defaultCategoryId = categories[0]?.id || "";
-    setPreviewRows(parsed.map(p => {
-      const isDuplicate = isDuplicateOf(p);
-      return { ...p, categoryId: defaultCategoryId, paymentMethod: guessPaymentMethod(p.description), isDuplicate, include: !isDuplicate };
+    const history = buildCategoryHistory(transactions);
+    const duplicates = findDuplicates(parsed, transactions);
+    setPreviewRows(parsed.map((p, i) => {
+      const { categoryId, source } = suggestCategory(p, categories, history);
+      return {
+        ...p,
+        categoryId,
+        categorySource: source,
+        paymentMethod: p.paymentMethod !== undefined ? p.paymentMethod : guessPaymentMethod(p.description),
+        isDuplicate: duplicates[i],
+        include: !duplicates[i],
+      };
     }));
     setStep("preview");
+  }
+
+  /** Planilha (CSV ou XLSX) já em linhas: layout conhecido vai direto pra
+   * prévia; desconhecido pede o mapeamento de colunas. */
+  function handleTable(table: ParsedCsv) {
+    const profile = detectStatementProfile(table.headers);
+    if (profile) {
+      const { transactions: parsed, balances } = profile.parse(table.rows);
+      if (parsed.length === 0) {
+        toast.error("Não encontrei nenhuma transação nesse extrato.");
+        return;
+      }
+      setStatementInfo({
+        bankName: profile.bankName,
+        balances,
+        balanceGap: balances ? reconciliationGap(parsed, balances) : null,
+      });
+      buildPreview(parsed);
+      return;
+    }
+    setCsvData(table);
+    setMapping(guessColumnMapping(table.headers));
+    setStep("mapping");
   }
 
   async function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_FILE_BYTES) {
+      toast.error("Arquivo grande demais pra ser um extrato (máximo 5 MB).");
+      e.target.value = "";
+      return;
+    }
     setFileName(file.name);
+
+    if (/\.xlsx$/i.test(file.name)) {
+      try {
+        const [headers = [], ...rows] = readXlsxRows(new Uint8Array(await file.arrayBuffer()));
+        if (headers.length === 0) {
+          toast.error("A planilha está vazia.");
+          return;
+        }
+        handleTable({ headers, rows });
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Não consegui ler essa planilha.");
+      }
+      return;
+    }
 
     const content = await file.text();
     const looksLikeOfx = /\.ofx$/i.test(file.name) || content.includes("<STMTTRN>");
@@ -112,9 +188,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
         toast.error("Não consegui ler esse arquivo como CSV.");
         return;
       }
-      setCsvData(parsed);
-      setMapping(guessColumnMapping(parsed.headers));
-      setStep("mapping");
+      handleTable(parsed);
     }
   }
 
@@ -135,8 +209,22 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
   function toggleInclude(index: number) {
     setPreviewRows(prev => prev.map((r, i) => i === index ? { ...r, include: !r.include } : r));
   }
+  // Escolher a categoria de uma linha aplica a mesma escolha às outras
+  // linhas do mesmo estabelecimento que ainda estão com a sugestão automática
+  // (3 compras no "Uni Acai" = 1 clique, não 3). Linhas já escolhidas à mão
+  // não são tocadas.
   function updateCategory(index: number, categoryId: string) {
-    setPreviewRows(prev => prev.map((r, i) => i === index ? { ...r, categoryId } : r));
+    setPreviewRows(prev => {
+      const target = prev[index];
+      const key = merchantKey(target.description);
+      return prev.map((r, i) => {
+        if (i === index) return { ...r, categoryId, categorySource: null };
+        if (r.categorySource !== null && r.type === target.type && key && merchantKey(r.description) === key) {
+          return { ...r, categoryId, categorySource: null };
+        }
+        return r;
+      });
+    });
   }
   function updatePaymentMethod(index: number, value: string) {
     const paymentMethod = isPaymentMethod(value) ? value : null;
@@ -154,6 +242,8 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
 
   const includedRows = previewRows.filter(r => r.include);
   const duplicateCount = previewRows.filter(r => r.isDuplicate).length;
+  const autoCategorizedCount = previewRows.filter(r => r.categorySource === "history" || r.categorySource === "keyword").length;
+  const balanceGap = statementInfo?.balanceGap ?? null;
 
   async function handleImport() {
     if (includedRows.length === 0) {
@@ -185,15 +275,15 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
       {step === "upload" && (
         <div className="space-y-4">
           <p style={{ color: "var(--muted-foreground)", fontSize: "0.85rem" }}>
-            Importe um extrato exportado do seu banco ou cartão (CSV ou OFX) em vez de digitar cada transação uma por uma.
+            Importe um extrato exportado do seu banco ou cartão (XLSX, CSV ou OFX) em vez de digitar cada transação uma por uma.
           </p>
           <label
             className="flex flex-col items-center justify-center gap-2 rounded-xl p-8 cursor-pointer"
             style={{ border: "1px dashed var(--border)", background: "var(--secondary)" }}
           >
             <Upload size={22} style={{ color: "var(--muted-foreground)" }} />
-            <span style={{ color: "var(--foreground)", fontSize: "0.875rem", fontWeight: 500 }}>Escolher arquivo (.csv ou .ofx)</span>
-            <input ref={fileInputRef} type="file" accept=".csv,.ofx,text/csv" className="hidden" onChange={handleFileChange} />
+            <span style={{ color: "var(--foreground)", fontSize: "0.875rem", fontWeight: 500 }}>Escolher arquivo (.xlsx, .csv ou .ofx)</span>
+            <input ref={fileInputRef} type="file" accept=".xlsx,.csv,.ofx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="hidden" onChange={handleFileChange} />
           </label>
           <div className="flex justify-end">
             <Button type="button" variant="secondary" onClick={handleClose}>Cancelar</Button>
@@ -249,8 +339,27 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
       {step === "preview" && (
         <div className="space-y-3">
           <p style={{ color: "var(--muted-foreground)", fontSize: "0.85rem" }}>
+            {statementInfo && <>Extrato do {statementInfo.bankName} reconhecido. </>}
             {previewRows.length} transações encontradas — {includedRows.length} selecionada{includedRows.length === 1 ? "" : "s"} pra importar.
+            {autoCategorizedCount > 0 && <> {autoCategorizedCount} já vieram categorizadas.</>}
           </p>
+          {balanceGap !== null && statementInfo?.balances && (
+            balanceGap === 0 ? (
+              <div className="flex items-start gap-2 rounded-xl p-3" style={{ background: "rgba(16,217,164,0.1)", border: "1px solid rgba(16,217,164,0.3)" }}>
+                <CheckCircle2 size={15} style={{ color: "var(--success)", flexShrink: 0, marginTop: 2 }} />
+                <p style={{ color: "var(--success)", fontSize: "0.78rem" }}>
+                  Extrato confere: saldo inicial de {formatCurrency(statementInfo.balances.opening)} + movimentações = saldo final de {formatCurrency(statementInfo.balances.closing)}. Nada ficou de fora.
+                </p>
+              </div>
+            ) : (
+              <div className="flex items-start gap-2 rounded-xl p-3" style={{ background: "rgba(245,158,11,0.1)", border: "1px solid rgba(245,158,11,0.3)" }}>
+                <AlertTriangle size={15} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />
+                <p style={{ color: "var(--warning)", fontSize: "0.78rem" }}>
+                  As transações lidas não fecham com o saldo do extrato (diferença de {formatCurrency(Math.abs(balanceGap))}). Alguma linha pode não ter sido reconhecida — confira com o extrato do banco.
+                </p>
+              </div>
+            )
+          )}
           {duplicateCount > 0 && (
             <div className="flex items-start gap-2 rounded-xl p-3" style={{ background: "rgba(245,158,11,0.1)", border: "1px solid rgba(245,158,11,0.3)" }}>
               <AlertTriangle size={15} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />
@@ -283,6 +392,11 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
                     <p style={{ fontSize: "0.7rem", color: "var(--muted-foreground)" }}>
                       {toLocalDate(row.date).toLocaleDateString("pt-BR")}
                       {row.isDuplicate && " · possível duplicata"}
+                      {row.categorySource && SOURCE_LABEL[row.categorySource] && (
+                        <span title="Categoria escolhida automaticamente — confira">
+                          {" · "}<Sparkles size={10} style={{ display: "inline", verticalAlign: "-1px" }} /> {SOURCE_LABEL[row.categorySource]}
+                        </span>
+                      )}
                     </p>
                   </div>
                   <button type="button" onClick={() => toggleType(i)} aria-label={`Mudar tipo de "${row.description}"`}
