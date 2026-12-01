@@ -1,13 +1,19 @@
 <!DOCTYPE html>
-<html lang="en">
+<!-- pt-BR + translate="no": o app é todo em português. Com lang="en" o
+     Chrome oferecia (ou fazia sozinho, com "sempre traduzir inglês") a
+     tradução da página, e o tradutor troca os nós de texto que o React
+     controla — na próxima atualização de tela o React não acha mais esses
+     nós e a árvore inteira desmonta (tela preta). -->
+<html lang="pt-BR" translate="no">
 
 <head>
 
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="google" content="notranslate" />
   <title>Nexo</title>
   <meta name="description"
-    content="Manage personal finances with an intuitive platform offering expense tracking, budgeting, investment monitoring, and detailed financial reports." />
+    content="Controle financeiro pessoal: transações, orçamento, metas, cartões de crédito, investimentos e relatórios." />
   <meta name="robots" content="noindex, nofollow" />
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
