@@ -1,7 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
-import type { User } from "@supabase/supabase-js";
+import type { PostgrestError, User } from "@supabase/supabase-js";
 import { toast } from "sonner";
 import { supabase } from "../../lib/supabase";
+import { fetchAllPages } from "../../lib/fetchAllPages";
 import { useAuth } from "./AuthContext";
 import type { PaymentMethod } from "../../lib/paymentMethods";
 import { getInvoiceMonthForDate } from "../../lib/cards";
@@ -872,14 +873,28 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         cardsResult,
         invoicePaymentsResult,
       ] = await Promise.all([
-        supabase.from("transactions").select("*").eq("user_id", authUser.id).order("date", { ascending: false }),
+        // As que crescem sem limite vêm paginadas (fetchAllPages): o Supabase
+        // corta qualquer consulta em 1000 linhas, sem avisar.
+        fetchAllPages<Transaction, PostgrestError>((from, to, withCount) =>
+          supabase.from("transactions").select("*", withCount ? { count: "exact" } : undefined)
+            .eq("user_id", authUser.id)
+            .order("date", { ascending: false }).order("id", { ascending: false })
+            .range(from, to)),
         supabase.from("categories").select("*").eq("user_id", authUser.id).order("name", { ascending: true }),
         supabase.from("goals").select("*").eq("user_id", authUser.id).order("deadline", { ascending: true }),
         supabase.from("investments").select("*").eq("user_id", authUser.id).order("start_date", { ascending: false }),
         supabase.from("budgets").select("category_id, limit_amount, month, rollover_since").eq("user_id", authUser.id),
-        supabase.from("recurring_transactions").select("*").eq("user_id", authUser.id),
+        fetchAllPages<RecurringTransactionRow, PostgrestError>((from, to, withCount) =>
+          supabase.from("recurring_transactions").select("*", withCount ? { count: "exact" } : undefined)
+            .eq("user_id", authUser.id)
+            .order("id", { ascending: true })
+            .range(from, to)),
         supabase.from("cards").select("*").eq("user_id", authUser.id).order("name", { ascending: true }),
-        supabase.from("card_invoice_payments").select("*").eq("user_id", authUser.id).order("paid_at", { ascending: false }),
+        fetchAllPages<InvoicePaymentRow, PostgrestError>((from, to, withCount) =>
+          supabase.from("card_invoice_payments").select("*", withCount ? { count: "exact" } : undefined)
+            .eq("user_id", authUser.id)
+            .order("paid_at", { ascending: false }).order("id", { ascending: false })
+            .range(from, to)),
       ]);
 
       const failures: string[] = [];
@@ -989,12 +1004,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
     fetchTransactionsInRange: async (from, to) => {
       const user = await requireUser();
-      const { data, error } = await supabase
-        .from("transactions")
-        .select("*")
-        .eq("user_id", user.id)
-        .gte("date", from)
-        .lte("date", to);
+      const { data, error } = await fetchAllPages<Transaction, PostgrestError>((start, end, withCount) =>
+        supabase.from("transactions").select("*", withCount ? { count: "exact" } : undefined)
+          .eq("user_id", user.id)
+          .gte("date", from)
+          .lte("date", to)
+          .order("date", { ascending: false }).order("id", { ascending: false })
+          .range(start, end));
 
       if (error) {
         console.error("Erro ao buscar transações do período:", error);
@@ -1006,11 +1022,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     fetchTransactionsByImportRefs: async (refs) => {
       if (refs.length === 0) return [];
       const user = await requireUser();
-      const { data, error } = await supabase
-        .from("transactions")
-        .select("*")
-        .eq("user_id", user.id)
-        .overlaps("import_refs", refs);
+      const { data, error } = await fetchAllPages<Transaction, PostgrestError>((start, end, withCount) =>
+        supabase.from("transactions").select("*", withCount ? { count: "exact" } : undefined)
+          .eq("user_id", user.id)
+          .overlaps("import_refs", refs)
+          .order("id", { ascending: true })
+          .range(start, end));
 
       if (error) {
         // Sem a migração não existe import_refs: nenhuma linha foi marcada.
