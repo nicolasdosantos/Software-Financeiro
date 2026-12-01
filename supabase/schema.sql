@@ -470,3 +470,107 @@ alter table public.recurring_transactions add column if not exists payment_metho
 alter table public.recurring_transactions drop constraint if exists recurring_transactions_payment_method_check;
 alter table public.recurring_transactions add constraint recurring_transactions_payment_method_check
   check (payment_method is null or payment_method in ('pix', 'credit', 'debit', 'cash', 'boleto', 'transfer'));
+
+-- ============================================================================
+-- MIGRAÇÃO: cartões de crédito, faturas e pagamentos de fatura
+-- ============================================================================
+
+-- Um cartão de crédito do usuário. A fatura de cada compra é calculada a
+-- partir de closing_day (dia em que a fatura fecha) e due_day (dia em que
+-- vence) — ver src/lib/cards.ts. limit_amount é opcional (só pra mostrar
+-- "limite usado").
+create table if not exists public.cards (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  name text not null,
+  color text not null default '#8b5cf6',
+  limit_amount numeric(12, 2) check (limit_amount is null or limit_amount >= 0),
+  closing_day int not null check (closing_day between 1 and 31),
+  due_day int not null check (due_day between 1 and 31),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  -- Alvo das FKs compostas abaixo: garante que uma transação/pagamento só
+  -- consegue apontar pra um cartão do PRÓPRIO usuário (mesmo padrão de
+  -- categories/budgets), não pra um id de cartão de outra pessoa.
+  unique (user_id, id)
+);
+
+drop trigger if exists set_cards_updated_at on public.cards;
+create trigger set_cards_updated_at
+before update on public.cards
+for each row execute function public.set_updated_at();
+
+alter table public.cards enable row level security;
+
+drop policy if exists "Users can manage own cards" on public.cards;
+create policy "Users can manage own cards"
+on public.cards
+for all
+to authenticated
+using ((select auth.uid()) = user_id)
+with check ((select auth.uid()) = user_id);
+
+-- Pagamentos de fatura. Uma fatura pode ter mais de um pagamento (ex: um
+-- Pix antecipado no meio do mês + o resto no vencimento) — a fatura conta
+-- como paga quando a soma dos pagamentos cobre o total. Pagamento de fatura
+-- NÃO é uma transação: as compras já foram contadas uma a uma como despesa,
+-- e lançar o pagamento como despesa também contaria tudo em dobro.
+create table if not exists public.card_invoice_payments (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  card_id uuid not null,
+  invoice_month text not null check (invoice_month ~ '^\d{4}-\d{2}$'),
+  amount numeric(12, 2) not null check (amount > 0),
+  paid_at date not null,
+  notes text,
+  created_at timestamptz not null default now(),
+  foreign key (user_id, card_id) references public.cards(user_id, id) on delete cascade
+);
+
+alter table public.card_invoice_payments enable row level security;
+
+drop policy if exists "Users can manage own card invoice payments" on public.card_invoice_payments;
+create policy "Users can manage own card invoice payments"
+on public.card_invoice_payments
+for all
+to authenticated
+using ((select auth.uid()) = user_id)
+with check ((select auth.uid()) = user_id);
+
+create index if not exists card_invoice_payments_user_card_month_idx
+  on public.card_invoice_payments(user_id, card_id, invoice_month);
+
+-- Em qual cartão a compra foi feita e em qual fatura ("YYYY-MM" do mês de
+-- VENCIMENTO, igual os bancos chamam: "fatura de dezembro" vence em
+-- dezembro) ela entra. invoice_month é gravado na hora de salvar (calculado
+-- pelo dia de fechamento, mas editável), pra uma compra não "mudar de
+-- fatura" sozinha se o usuário trocar o dia de fechamento do cartão depois.
+-- Apagar o cartão não apaga as compras: só desliga elas do cartão
+-- (on delete set null (card_id) — só essa coluna, user_id fica).
+alter table public.transactions add column if not exists card_id uuid;
+alter table public.transactions add column if not exists invoice_month text;
+
+alter table public.transactions drop constraint if exists transactions_card_fkey;
+alter table public.transactions add constraint transactions_card_fkey
+  foreign key (user_id, card_id) references public.cards(user_id, id) on delete set null (card_id);
+
+alter table public.transactions drop constraint if exists transactions_invoice_month_check;
+alter table public.transactions add constraint transactions_invoice_month_check
+  check (invoice_month is null or invoice_month ~ '^\d{4}-\d{2}$');
+
+create index if not exists transactions_card_invoice_idx
+  on public.transactions(user_id, card_id, invoice_month) where card_id is not null;
+
+-- A série recorrente/parcelada guarda o cartão pra cada ocorrência gerada
+-- (ex: assinatura sempre no mesmo cartão) cair na fatura certa.
+alter table public.recurring_transactions add column if not exists card_id uuid;
+
+alter table public.recurring_transactions drop constraint if exists recurring_transactions_card_fkey;
+alter table public.recurring_transactions add constraint recurring_transactions_card_fkey
+  foreign key (user_id, card_id) references public.cards(user_id, id) on delete set null (card_id);
+
+create index if not exists recurring_transactions_user_card_idx
+  on public.recurring_transactions(user_id, card_id) where card_id is not null;
+
+-- Faz a API do Supabase enxergar as tabelas/colunas novas na hora.
+notify pgrst, 'reload schema';

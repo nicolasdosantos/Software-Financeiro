@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   LayoutDashboard, ArrowLeftRight, CalendarDays, Tag, BarChart3,
-  Target, PiggyBank, TrendingUp, User, FileText, Search, Plus,
+  Target, PiggyBank, TrendingUp, User, FileText, Search, Plus, CreditCard,
 } from "lucide-react";
 import { useFinance, formatCurrency, toLocalDate } from "../context/FinanceContext";
 import type { TransactionType } from "../context/FinanceContext";
@@ -21,6 +21,7 @@ const PAGES = [
   { path: "/categorias", label: "Categorias", icon: Tag },
   { path: "/graficos", label: "Gráficos", icon: BarChart3 },
   { path: "/metas", label: "Metas", icon: Target },
+  { path: "/cartoes", label: "Cartões", icon: CreditCard },
   { path: "/planejamento", label: "Planejamento", icon: PiggyBank },
   { path: "/investimentos", label: "Investimentos", icon: TrendingUp },
   { path: "/relatorios", label: "Relatórios", icon: FileText },
@@ -34,6 +35,7 @@ const QUICK_ACTIONS = [
   { path: "/categorias", label: "Nova Categoria", icon: Tag },
   { path: "/metas", label: "Nova Meta", icon: Target },
   { path: "/investimentos", label: "Novo Investimento", icon: TrendingUp },
+  { path: "/cartoes", label: "Novo Cartão", icon: CreditCard },
 ];
 
 const MAX_TX_RESULTS = 6;

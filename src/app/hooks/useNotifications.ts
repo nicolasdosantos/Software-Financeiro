@@ -9,8 +9,12 @@ import {
   getBudgetLimit,
   getBudgetCategoryIds,
 } from "../context/FinanceContext";
+import { formatInvoiceMonth, listInvoiceMonths, summarizeInvoice } from "../../lib/cards";
 
-export type NotificationKind = "budgetAlert" | "goalUpdate" | "weeklyReport" | "monthlyBalance";
+/** Avisa de fatura a vencer com esta antecedência (em dias). */
+const INVOICE_DUE_WARNING_DAYS = 5;
+
+export type NotificationKind = "budgetAlert" | "goalUpdate" | "weeklyReport" | "monthlyBalance" | "invoiceDue";
 
 export interface AppNotification {
   /** Estável enquanto a condição que gerou a notificação não mudar — é o que
@@ -63,7 +67,7 @@ function mondayOf(date: Date): Date {
  */
 export function useNotifications(): AppNotification[] {
   const { user } = useAuth();
-  const { transactions, categories, goals, budgets, currentMonth, loading } = useFinance();
+  const { transactions, categories, goals, budgets, currentMonth, loading, cards, invoicePayments } = useFinance();
 
   const prefs: NotificationPrefs = {
     ...DEFAULT_PREFS,
@@ -73,6 +77,33 @@ export function useNotifications(): AppNotification[] {
   return useMemo(() => {
     if (loading) return [];
     const list: AppNotification[] = [];
+
+    // Fatura de cartão vencida ou vencendo nos próximos dias, ainda não paga.
+    // Sempre ligado (não tem preferência própria): esquecer uma fatura custa
+    // juros de rotativo, é o aviso mais caro de perder.
+    const invoiceToday = formatDate(new Date());
+    const warnUntil = new Date();
+    warnUntil.setDate(warnUntil.getDate() + INVOICE_DUE_WARNING_DAYS);
+    const warnUntilStr = formatDate(warnUntil);
+    for (const card of cards) {
+      for (const month of listInvoiceMonths(card, transactions, invoicePayments, invoiceToday)) {
+        const inv = summarizeInvoice(card, month, transactions, invoicePayments, invoiceToday);
+        if (inv.remaining <= 0.005 || inv.status === "paid") continue;
+        const overdue = inv.status === "overdue";
+        if (!overdue && (inv.period.dueDate > warnUntilStr || invoiceToday < inv.period.closingDate)) continue;
+        const [, dm, dd] = inv.period.dueDate.split("-");
+        list.push({
+          // O status no id faz o aviso de "vence em breve" dispensado não
+          // esconder o de "venceu" depois.
+          id: `invoice-${card.id}-${month}-${overdue ? "overdue" : "due"}`,
+          title: overdue
+            ? `Fatura do ${card.name} vencida`
+            : `Fatura do ${card.name} vence ${inv.period.dueDate === invoiceToday ? "hoje" : `em ${dd}/${dm}`}`,
+          description: `Fatura de ${formatInvoiceMonth(month)}: falta pagar ${formatCurrency(inv.remaining)}.`,
+          kind: "invoiceDue",
+        });
+      }
+    }
 
     if (prefs.budgetAlert) {
       // Uma linha por categoria, não por registro de budgets — a tabela pode
@@ -140,5 +171,5 @@ export function useNotifications(): AppNotification[] {
     }
 
     return list;
-  }, [loading, prefs.budgetAlert, prefs.goalUpdate, prefs.monthlyBalance, prefs.weeklyReport, budgets, transactions, categories, goals, currentMonth]);
+  }, [loading, prefs.budgetAlert, prefs.goalUpdate, prefs.monthlyBalance, prefs.weeklyReport, budgets, transactions, categories, goals, currentMonth, cards, invoicePayments]);
 }

@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "motion/react";
 import { Plus, Search, Edit2, Trash2, ChevronUp, ChevronDown, ChevronRight, X, Copy, Ban, Upload, Wallet } from "lucide-react";
 import { toast } from "sonner";
@@ -12,6 +12,8 @@ import {
   PAYMENT_METHODS, UNSPECIFIED_PAYMENT_METHOD, UNSPECIFIED_PAYMENT_METHOD_INFO,
 } from "../../lib/paymentMethods";
 import type { PaymentMethod, PaymentMethodKey } from "../../lib/paymentMethods";
+import { formatInvoiceMonth, getInvoiceMonthForDate, getInvoicePeriod } from "../../lib/cards";
+import type { Card } from "../../lib/cards";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { useOpenAddFromNav } from "../hooks/useOpenAddFromNav";
 import { Modal } from "./shared/Modal";
@@ -154,6 +156,13 @@ function buildListRows(list: Transaction[], mode: SplitDisplayMode): ListRow[] {
   return rows;
 }
 
+/** "YYYY-MM" deslocado `delta` meses. */
+function shiftMonthKey(month: string, delta: number): string {
+  const [y, m] = month.split("-").map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
 /** Chave de filtro/agrupamento de uma transação: a forma dela, ou
  * "unspecified" quando não tem (ou tem um valor desconhecido). */
 function paymentKeyOf(tx: Transaction): PaymentMethodKey {
@@ -172,14 +181,19 @@ function commonPaymentMethod(parts: Transaction[]): PaymentMethod | null {
 /** Selo pequeno com a forma de pagamento, ao lado da categoria na lista.
  * Transação sem forma não mostra selo nenhum — com o histórico inteiro como
  * "não informado" no começo, um selo cinza em toda linha só poluiria. */
-function PaymentMethodBadge({ method, size = "md" }: { method: string | null | undefined; size?: "sm" | "md" }) {
+function PaymentMethodBadge({ method, card, size = "md" }: { method: string | null | undefined; card?: Card | null; size?: "sm" | "md" }) {
   if (!isPaymentMethod(method)) return null;
   const info = getPaymentMethodInfo(method);
+  // Compra no crédito ligada a um cartão mostra o nome do cartão ("💳
+  // Bradesco") em vez de só "Crédito" — com mais de um cartão, é isso que
+  // importa saber na lista.
+  const showCard = method === "credit" && card;
+  const color = showCard ? card.color : info.color;
   return (
     <span className={`${size === "sm" ? "px-1.5 py-0.5" : "px-2 py-1"} rounded-full text-xs whitespace-nowrap`}
-      title={info.label}
-      style={{ background: `${info.color}20`, color: info.color }}>
-      <span aria-hidden="true">{info.icon}</span> {info.shortLabel}
+      title={showCard ? `Cartão de crédito ${card.name}` : info.label}
+      style={{ background: `${color}20`, color }}>
+      <span aria-hidden="true">{info.icon}</span> {showCard ? card.name : info.shortLabel}
     </span>
   );
 }
@@ -189,26 +203,38 @@ interface BulkPaymentMethodFormProps {
    * ação age, então dá pra mirar com os filtros (mês, categoria, busca). */
   transactions: Transaction[];
   onApply: (ids: string[], method: PaymentMethod | null) => Promise<void>;
+  cards: Card[];
+  /** Usado quando a forma escolhida é crédito e um cartão foi escolhido. */
+  onApplyCard: (ids: string[], cardId: string) => Promise<void>;
   onClose: () => void;
 }
 
-function BulkPaymentMethodForm({ transactions, onApply, onClose }: BulkPaymentMethodFormProps) {
+function BulkPaymentMethodForm({ transactions, onApply, cards, onApplyCard, onClose }: BulkPaymentMethodFormProps) {
   const [method, setMethod] = useState<PaymentMethod | null>(null);
+  const [cardId, setCardId] = useState(cards[0]?.id ?? "");
   // Desligado por padrão: o caso comum é preencher só as que ainda estão
   // sem forma, sem sobrescrever o que alguém já marcou à mão.
   const [includeAlreadySet, setIncludeAlreadySet] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  const withoutMethod = transactions.filter(t => !isPaymentMethod(t.payment_method));
-  const targets = includeAlreadySet ? transactions : withoutMethod;
-  const alreadySetCount = transactions.length - withoutMethod.length;
+  const assigningCard = method === "credit" && cards.length > 0 && cardId !== "";
+  // Ligando a um cartão, "já preenchida" = já está em algum cartão (uma
+  // compra marcada só como "Crédito" ainda precisa receber o cartão).
+  const isAlreadySet = (t: Transaction) => assigningCard ? Boolean(t.card_id) : isPaymentMethod(t.payment_method);
+  const notSet = transactions.filter(t => !isAlreadySet(t));
+  const targets = includeAlreadySet ? transactions : notSet;
+  const alreadySetCount = transactions.length - notSet.length;
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (submitting || !method || targets.length === 0) return;
     setSubmitting(true);
     try {
-      await onApply(targets.map(t => t.id), method);
+      if (assigningCard) {
+        await onApplyCard(targets.map(t => t.id), cardId);
+      } else {
+        await onApply(targets.map(t => t.id), method);
+      }
       toast.success(`Forma de pagamento definida em ${targets.length} ${targets.length === 1 ? "transação" : "transações"}.`);
       onClose();
     } catch (err) {
@@ -228,12 +254,31 @@ function BulkPaymentMethodForm({ transactions, onApply, onClose }: BulkPaymentMe
         <Label id="bulk-payment-method-label">Forma de pagamento</Label>
         <PaymentMethodPicker value={method} onChange={setMethod} labelledBy="bulk-payment-method-label" />
       </div>
+      {method === "credit" && cards.length > 0 && (
+        <div className="space-y-1.5">
+          <Label htmlFor="bulk-card">Cartão</Label>
+          <Select value={cardId || "none"} onValueChange={(v) => setCardId(v === "none" ? "" : v)}>
+            <SelectTrigger id="bulk-card" className="w-full"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {cards.map(c => <SelectItem key={c.id} value={c.id}>💳 {c.name}</SelectItem>)}
+              <SelectItem value="none">Sem cartão (só marcar como crédito)</SelectItem>
+            </SelectContent>
+          </Select>
+          {assigningCard && (
+            <p style={{ color: "var(--muted-foreground)", fontSize: "0.75rem" }}>
+              Cada compra vai para a fatura certa pela data dela.
+            </p>
+          )}
+        </div>
+      )}
       {alreadySetCount > 0 && (
         <label className="flex items-center gap-2 cursor-pointer" htmlFor="bulk-include-set">
           <Checkbox id="bulk-include-set" checked={includeAlreadySet}
             onCheckedChange={(checked) => setIncludeAlreadySet(checked === true)} />
           <Label htmlFor="bulk-include-set" className="cursor-pointer" style={{ fontWeight: 400, color: "var(--muted-foreground)", fontSize: "0.8rem" }}>
-            {alreadySetCount === 1 ? "Substituir também a 1 que já tem forma de pagamento" : `Substituir também as ${alreadySetCount} que já têm forma de pagamento`}
+            {assigningCard
+              ? (alreadySetCount === 1 ? "Mover também a 1 que já está em um cartão" : `Mover também as ${alreadySetCount} que já estão em um cartão`)
+              : (alreadySetCount === 1 ? "Substituir também a 1 que já tem forma de pagamento" : `Substituir também as ${alreadySetCount} que já têm forma de pagamento`)}
           </Label>
         </label>
       )}
@@ -276,7 +321,7 @@ interface SplitPartInput {
 }
 
 function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, onAddSplit, onClose }: TransactionFormProps) {
-  const { categories } = useFinance();
+  const { categories, cards } = useFinance();
   const { user } = useAuth();
   const source = initial ?? prefill;
   const [form, setForm] = useState({
@@ -293,6 +338,18 @@ function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, on
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod | null>(
     () => source ? (source.payment_method ?? null) : loadLastPaymentMethod(user?.id),
   );
+  // Cartão (só aparece no crédito). Novo lançamento começa no primeiro
+  // cartão cadastrado — quem tem um cartão só nem precisa escolher.
+  const [cardId, setCardId] = useState<string>(() => source ? (source.card_id ?? "") : (cards[0]?.id ?? ""));
+  // Fatura escolhida à mão; null = automática pela data e pelo fechamento.
+  // Só uma edição herda o ajuste manual (duplicar usa a data de hoje, então
+  // a fatura volta a ser calculada).
+  const [invoiceOverride, setInvoiceOverride] = useState<string | null>(() => {
+    if (!initial?.card_id || !initial.invoice_month) return null;
+    const card = cards.find(c => c.id === initial.card_id);
+    if (!card) return null;
+    return getInvoiceMonthForDate(initial.date, card.closingDay, card.dueDay) === initial.invoice_month ? null : initial.invoice_month;
+  });
   const [submitting, setSubmitting] = useState(false);
   // Repetir e Dividir só fazem sentido criando uma transação do zero — editar
   // uma ocorrência existente ou duplicar não mexe em nenhum dos dois.
@@ -324,6 +381,10 @@ function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, on
     setSplitParts(prev => prev.filter((_, i) => i !== index));
   }
 
+  const selectedCard = paymentMethod === "credit" ? cards.find(c => c.id === cardId) ?? null : null;
+  const autoInvoice = selectedCard ? getInvoiceMonthForDate(form.date, selectedCard.closingDay, selectedCard.dueDay) : null;
+  const invoiceMonth = selectedCard ? (invoiceOverride ?? autoInvoice) : null;
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (submitting) return;
@@ -351,6 +412,8 @@ function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, on
           parts,
           mainCategoryId: splitMainCategoryId || null,
           paymentMethod,
+          cardId: selectedCard?.id ?? null,
+          invoiceMonth,
         });
         saveLastPaymentMethod(user?.id, paymentMethod);
         toast.success("Transação dividida criada com sucesso!");
@@ -387,7 +450,12 @@ function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, on
       // Sem isso, salvar mandaria a coluna sempre — e quebraria num banco em
       // que a migração da coluna ainda não rodou.
       const paymentFields = paymentMethod || initial?.payment_method ? { payment_method: paymentMethod } : {};
-      const data = { ...form, amount, ...paymentFields };
+      // Mesma lógica pro cartão: grava quando tem cartão, ou limpa quando uma
+      // edição tirou a transação do cartão (ex: trocou crédito por Pix).
+      const cardFields = selectedCard
+        ? { card_id: selectedCard.id, invoice_month: invoiceMonth }
+        : initial?.card_id ? { card_id: null, invoice_month: null } : {};
+      const data = { ...form, amount, ...paymentFields, ...cardFields };
       if (initial) {
         await onUpdate({ ...data, id: initial.id });
       } else if (isRepeating) {
@@ -400,6 +468,7 @@ function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, on
           startDate: data.date,
           installmentsTotal,
           paymentMethod,
+          cardId: selectedCard?.id ?? null,
         });
       } else {
         await onAdd(data);
@@ -518,9 +587,52 @@ function TransactionForm({ initial, prefill, onAdd, onUpdate, onAddRecurring, on
         {paymentMethod === "credit" && (
           <p style={{ color: "var(--muted-foreground)", fontSize: "0.72rem" }}>
             Pix no crédito também entra aqui — o dinheiro só sai quando a fatura é paga.
+            {cards.length === 0 && (
+              <> Cadastre seus cartões em <Link to="/cartoes" style={{ color: "var(--primary)" }}>Cartões</Link> para acompanhar cada fatura.</>
+            )}
           </p>
         )}
       </div>
+      {paymentMethod === "credit" && cards.length > 0 && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="space-y-1.5">
+            <Label htmlFor="tx-card">Cartão</Label>
+            <Select value={cardId || "none"} onValueChange={(v) => { setCardId(v === "none" ? "" : v); setInvoiceOverride(null); }}>
+              <SelectTrigger id="tx-card" className="w-full"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {cards.map(c => <SelectItem key={c.id} value={c.id}>💳 {c.name}</SelectItem>)}
+                <SelectItem value="none">Sem cartão</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          {selectedCard && autoInvoice && invoiceMonth && (
+            repeatMode !== "none" && canRepeat ? (
+              <p className="self-end pb-2" style={{ color: "var(--muted-foreground)", fontSize: "0.75rem" }}>
+                Cada parcela/mês entra na fatura da sua data.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                <Label htmlFor="tx-invoice">Fatura</Label>
+                <Select value={invoiceMonth} onValueChange={(v) => setInvoiceOverride(v === autoInvoice ? null : v)}>
+                  <SelectTrigger id="tx-invoice" className="w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {[-1, 0, 1, 2].map(delta => {
+                      const m = shiftMonthKey(autoInvoice, delta);
+                      const due = getInvoicePeriod(m, selectedCard.closingDay, selectedCard.dueDay).dueDate;
+                      return (
+                        <SelectItem key={m} value={m}>
+                          {formatInvoiceMonth(m)} · vence {toLocalDate(due).toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })}
+                          {delta === 0 ? " (pela data)" : ""}
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              </div>
+            )
+          )}
+        </div>
+      )}
       {canRepeat && (
         <label className="flex items-center gap-2 cursor-pointer" htmlFor="tx-split">
           <Checkbox id="tx-split" checked={isSplitting} disabled={repeatMode !== "none"}
@@ -647,7 +759,7 @@ function EditSplitGroupForm({ initial, onSave, onClose }: EditSplitGroupFormProp
 export function Transactions() {
   const {
     transactions, categories, recurringTransactions,
-    addTransaction, updateTransaction, deleteTransaction, setPaymentMethodBulk,
+    addTransaction, updateTransaction, deleteTransaction, setPaymentMethodBulk, setCardBulk, cards,
     addRecurringTransaction, cancelRecurringTransaction, addSplitTransaction, updateSplitGroup, deleteSplitGroup,
     loading,
   } = useFinance();
@@ -768,6 +880,7 @@ export function Transactions() {
   const totalPages = pageSize === "all" ? 1 : Math.max(1, Math.ceil(rows.length / pageSize));
   const pagedRows = pageSize === "all" ? rows : rows.slice((page - 1) * pageSize, page * pageSize);
   const months = getDistinctMonths(transactions).reverse();
+  const cardOf = (id: string | null | undefined) => (id ? cards.find(c => c.id === id) ?? null : null);
   // Soma do que está filtrado — responde direto "quanto gastei no Pix em
   // novembro" escolhendo os dois filtros, sem precisar ir pros gráficos.
   const filteredExpense = filtered.filter(t => t.type === "expense").reduce((sum, t) => sum + t.amount, 0);
@@ -799,7 +912,7 @@ export function Transactions() {
                 style={{ background: cat ? `${cat.color}20` : "var(--secondary)", color: cat?.color || "var(--muted-foreground)" }}>
                 {cat?.name}
               </span>
-              <PaymentMethodBadge method={tx.payment_method} size="sm" />
+              <PaymentMethodBadge method={tx.payment_method} card={cardOf(tx.card_id)} size="sm" />
               {recurringBadge && (
                 <span className="px-1.5 py-0.5 rounded-full text-xs" style={{ background: "rgba(var(--primary-rgb),0.14)", color: "var(--primary)" }}>
                   {recurringBadge}
@@ -876,7 +989,7 @@ export function Transactions() {
                 <span className="px-1.5 py-0.5 rounded-full text-xs whitespace-nowrap" style={{ background: "rgba(var(--primary-rgb),0.14)", color: "var(--primary)" }}>
                   <span className="hidden sm:inline">Dividida em </span>{parts.length} categorias
                 </span>
-                <PaymentMethodBadge method={commonPaymentMethod(parts)} size="sm" />
+                <PaymentMethodBadge method={commonPaymentMethod(parts)} card={cardOf(parts[0]?.card_id)} size="sm" />
                 <span style={{ color: "var(--muted-foreground)", fontSize: "0.7rem" }}>
                   {toLocalDate(first.date).toLocaleDateString("pt-BR")}
                 </span>
@@ -949,7 +1062,7 @@ export function Transactions() {
             <span className="px-2 py-1 rounded-full text-xs" style={{ background: cat ? `${cat.color}20` : "var(--secondary)", color: cat?.color || "var(--muted-foreground)" }}>
               {cat?.name || "-"}
             </span>
-            <PaymentMethodBadge method={tx.payment_method} />
+            <PaymentMethodBadge method={tx.payment_method} card={cardOf(tx.card_id)} />
             {recurringBadge && (
               <span className="px-2 py-1 rounded-full text-xs" style={{ background: "rgba(var(--primary-rgb),0.14)", color: "var(--primary)" }}>
                 {recurringBadge}
@@ -1035,7 +1148,7 @@ export function Transactions() {
               <span className="px-2 py-1 rounded-full text-xs" style={{ background: "rgba(var(--primary-rgb),0.14)", color: "var(--primary)" }}>
                 Dividida em {parts.length} categorias
               </span>
-              <PaymentMethodBadge method={commonPaymentMethod(parts)} />
+              <PaymentMethodBadge method={commonPaymentMethod(parts)} card={cardOf(parts[0]?.card_id)} />
             </div>
           </td>
           <td style={{ padding: "12px 16px", color: "var(--muted-foreground)", fontSize: "0.8rem", whiteSpace: "nowrap" }}>
@@ -1305,7 +1418,7 @@ export function Transactions() {
 
       <Modal open={showBulkPayment} onClose={() => setShowBulkPayment(false)} title="Forma de pagamento em lote">
         {showBulkPayment && (
-          <BulkPaymentMethodForm transactions={filtered} onApply={setPaymentMethodBulk} onClose={() => setShowBulkPayment(false)} />
+          <BulkPaymentMethodForm transactions={filtered} onApply={setPaymentMethodBulk} cards={cards} onApplyCard={setCardBulk} onClose={() => setShowBulkPayment(false)} />
         )}
       </Modal>
 

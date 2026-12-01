@@ -3,7 +3,7 @@ import { NavLink } from "react-router-dom";
 import {
   LayoutDashboard, ArrowLeftRight, CalendarDays, Tag, BarChart3,
   Target, PiggyBank, TrendingUp, User, FileText, ChevronLeft,
-  Bell, Wallet, X
+  Bell, Wallet, X, CreditCard
 } from "lucide-react";
 import { useUser } from "../../hooks/useUser";
 import { useNavigate } from "react-router-dom";
@@ -16,6 +16,7 @@ const navItems = [
   { path: "/categorias", label: "Categorias", icon: Tag },
   { path: "/graficos", label: "Gráficos", icon: BarChart3 },
   { path: "/metas", label: "Metas", icon: Target },
+  { path: "/cartoes", label: "Cartões", icon: CreditCard },
   { path: "/planejamento", label: "Planejamento", icon: PiggyBank },
   { path: "/investimentos", label: "Investimentos", icon: TrendingUp },
   { path: "/relatorios", label: "Relatórios", icon: FileText },
