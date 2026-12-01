@@ -659,6 +659,28 @@ function cardColumns(
   return { card_id: card.id, invoice_month: invoiceMonth || getInvoiceMonthForDate(date, card.closingDay, card.dueDay) };
 }
 
+/**
+ * Insere ocorrências geradas de uma série recorrente sem duplicar: com o app
+ * aberto em duas abas ou dois aparelhos, os dois catch-ups rodavam ao mesmo
+ * tempo e inseriam as mesmas ocorrências (mesma série, mesma data) duas
+ * vezes. A constraint transactions_recurring_date_unique (recurring_id, date)
+ * barra a segunda, e o upsert com ignoreDuplicates só pula as que já existem
+ * — devolvendo apenas as que esta chamada criou de fato.
+ *
+ * 42P10 = a constraint ainda não existe (migração não rodou neste banco):
+ * cai no insert simples de antes, pra recorrência não parar de funcionar.
+ */
+async function insertRecurringOccurrences(rows: Record<string, unknown>[]) {
+  const result = await supabase
+    .from("transactions")
+    .upsert(rows, { onConflict: "recurring_id,date", ignoreDuplicates: true })
+    .select("*");
+  if (result.error?.code === "42P10") {
+    return supabase.from("transactions").insert(rows).select("*");
+  }
+  return result;
+}
+
 function mapCard(row: CardRow): Card {
   return {
     id: row.id,
@@ -874,7 +896,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         user_id: authUser.id,
       }));
 
-      const { data, error } = await supabase.from("transactions").insert(newRows).select("*");
+      const { data, error } = await insertRecurringOccurrences(newRows);
       if (error) {
         // Uma série com problema (ex: categoria apagada) não deveria travar
         // o carregamento das outras — só loga e segue pras próximas.
@@ -1450,7 +1472,20 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
       if (txError) {
         console.error("Erro ao gerar transações da recorrência:", txError);
-        toast.error("A recorrência foi criada, mas houve um erro ao gerar as transações. Tente recarregar a página.");
+        // Desfaz a série: sem isso ela ficava gravada já marcada como
+        // "gerada até lastDate" mas sem nenhuma transação — o catch-up nunca
+        // mais criava essas ocorrências, e a recorrência sumia em silêncio.
+        const { error: rollbackError } = await supabase
+          .from("recurring_transactions")
+          .delete()
+          .eq("id", series.id)
+          .eq("user_id", user.id);
+        if (rollbackError) {
+          console.error("Erro ao desfazer a recorrência incompleta:", rollbackError);
+          toast.error("A recorrência foi criada, mas houve um erro ao gerar as transações. Tente recarregar a página.");
+        } else {
+          toast.error("Não foi possível criar a recorrência. Nada foi salvo, tente de novo.");
+        }
         throw txError;
       }
 
