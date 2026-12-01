@@ -1,11 +1,15 @@
 import { Suspense, lazy } from "react";
-import { BrowserRouter, Routes, Route } from "react-router-dom";
+import type { ComponentType, ReactNode } from "react";
+import { BrowserRouter, Routes, Route, useLocation } from "react-router-dom";
 
 import { AuthProvider } from "./context/AuthContext";
 import { FinanceProvider } from "./context/FinanceContext";
 import { AccentColorEffect } from "./components/AccentColorEffect";
 import { ThemeEffect } from "./components/ThemeEffect";
 import { ThemedToaster } from "./components/ThemedToaster";
+
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { isChunkLoadError, reloadOnceForNewVersion } from "../lib/chunkReload";
 
 import MainLayout from "./layouts/MainLayout";
 
@@ -16,21 +20,40 @@ import { ProtectedRoute } from "../routes/ProtectedRoute";
 // o wizard de importação, etc.) entrar no bundle inicial. As páginas usam
 // export nomeado (não default), daí o .then(m => ({ default: m.X })) —
 // React.lazy() exige um módulo com export default.
-const Login = lazy(() => import("./pages/Login").then((m) => ({ default: m.Login })));
-const Cadastro = lazy(() => import("./pages/Cadastro").then((m) => ({ default: m.Cadastro })));
-const NotFound = lazy(() => import("./pages/NotFound").then((m) => ({ default: m.NotFound })));
+//
+// lazyPage = lazy + recarregar sozinho quando o arquivo da tela não existe
+// mais no servidor (deploy novo com a aba ainda na versão antiga — ver
+// lib/chunkReload). Enquanto recarrega, devolve uma promise que nunca
+// resolve: o Suspense segue mostrando "Carregando..." em vez de piscar erro.
+function lazyPage<T extends ComponentType>(load: () => Promise<{ default: T }>) {
+  return lazy(() => load().catch((error: unknown) => {
+    if (isChunkLoadError(error) && reloadOnceForNewVersion()) return new Promise<never>(() => {});
+    throw error;
+  }));
+}
 
-const Dashboard = lazy(() => import("./components/Dashboard").then((m) => ({ default: m.Dashboard })));
-const Transactions = lazy(() => import("./components/Transactions").then((m) => ({ default: m.Transactions })));
-const Monthly = lazy(() => import("./components/Monthly").then((m) => ({ default: m.Monthly })));
-const Categories = lazy(() => import("./components/Categories").then((m) => ({ default: m.Categories })));
-const Charts = lazy(() => import("./components/Charts").then((m) => ({ default: m.Charts })));
-const Goals = lazy(() => import("./components/Goals").then((m) => ({ default: m.Goals })));
-const Planning = lazy(() => import("./components/Planning").then((m) => ({ default: m.Planning })));
-const Cards = lazy(() => import("./components/Cards").then((m) => ({ default: m.Cards })));
-const Investments = lazy(() => import("./components/Investments").then((m) => ({ default: m.Investments })));
-const Profile = lazy(() => import("./components/Profile").then((m) => ({ default: m.Profile })));
-const Reports = lazy(() => import("./components/Reports").then((m) => ({ default: m.Reports })));
+/** Erro numa tela vira mensagem com "Recarregar" (não tela preta); trocar de
+ * página pelo menu (pathname novo) sai da tela de erro. */
+function RouteErrorBoundary({ children }: { children: ReactNode }) {
+  const location = useLocation();
+  return <ErrorBoundary resetKey={location.pathname}>{children}</ErrorBoundary>;
+}
+
+const Login = lazyPage(() => import("./pages/Login").then((m) => ({ default: m.Login })));
+const Cadastro = lazyPage(() => import("./pages/Cadastro").then((m) => ({ default: m.Cadastro })));
+const NotFound = lazyPage(() => import("./pages/NotFound").then((m) => ({ default: m.NotFound })));
+
+const Dashboard = lazyPage(() => import("./components/Dashboard").then((m) => ({ default: m.Dashboard })));
+const Transactions = lazyPage(() => import("./components/Transactions").then((m) => ({ default: m.Transactions })));
+const Monthly = lazyPage(() => import("./components/Monthly").then((m) => ({ default: m.Monthly })));
+const Categories = lazyPage(() => import("./components/Categories").then((m) => ({ default: m.Categories })));
+const Charts = lazyPage(() => import("./components/Charts").then((m) => ({ default: m.Charts })));
+const Goals = lazyPage(() => import("./components/Goals").then((m) => ({ default: m.Goals })));
+const Planning = lazyPage(() => import("./components/Planning").then((m) => ({ default: m.Planning })));
+const Cards = lazyPage(() => import("./components/Cards").then((m) => ({ default: m.Cards })));
+const Investments = lazyPage(() => import("./components/Investments").then((m) => ({ default: m.Investments })));
+const Profile = lazyPage(() => import("./components/Profile").then((m) => ({ default: m.Profile })));
+const Reports = lazyPage(() => import("./components/Reports").then((m) => ({ default: m.Reports })));
 
 function RouteFallback() {
   return (
@@ -58,6 +81,7 @@ export default function App() {
       <FinanceProvider>
         <ThemedToaster />
         <BrowserRouter>
+          <RouteErrorBoundary>
           <Suspense fallback={<RouteFallback />}>
             <Routes>
 
@@ -91,6 +115,7 @@ export default function App() {
 
             </Routes>
           </Suspense>
+          </RouteErrorBoundary>
         </BrowserRouter>
       </FinanceProvider>
     </AuthProvider>
