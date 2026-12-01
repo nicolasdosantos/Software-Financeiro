@@ -148,6 +148,19 @@ describe("suggestCategory", () => {
     expect(suggestCategory(expense("Mercadolivre"), CATEGORIES, new Map()).categoryId).toBe(categoryId("Compras"));
   });
 
+  it("usa Assinaturas e Contas quando o usuário tem essas categorias", () => {
+    const withExtras: Category[] = [
+      ...CATEGORIES,
+      { id: "c-ass", name: "Assinaturas", icon: "", color: "", type: "custom" },
+      { id: "c-con", name: "Contas", icon: "", color: "", type: "custom" },
+    ];
+    expect(suggestCategory(expense("Discord Nitromonthl"), withExtras, new Map()).categoryId).toBe("c-ass");
+    expect(suggestCategory(expense("Vivo"), withExtras, new Map()).categoryId).toBe("c-con");
+    // Sem essas categorias, cai nas padrão.
+    expect(suggestCategory(expense("Discord Nitromonthl"), CATEGORIES, new Map()).categoryId).toBe(categoryId("Lazer"));
+    expect(suggestCategory(expense("Vivo"), CATEGORIES, new Map()).categoryId).toBe(categoryId("Moradia"));
+  });
+
   it("usa Outros quando nada bate", () => {
     expect(suggestCategory(expense("Fulano"), CATEGORIES, new Map())).toEqual({ categoryId: categoryId("Outros"), source: "fallback" });
   });
