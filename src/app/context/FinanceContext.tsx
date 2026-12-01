@@ -40,6 +40,12 @@ export interface Transaction {
    * dia de fechamento do cartão na hora de salvar, mas editável — ver
    * src/lib/cards.ts. */
   invoice_month?: string | null;
+  /** Nome do estabelecimento como veio do extrato (só em importadas) — é
+   * por ele que a importação reconhece o lugar no mês seguinte. */
+  bank_description?: string | null;
+  /** Linhas do extrato que esta transação representa (ver
+   * lib/importSuggestions: importFingerprint). Evita reimportar. */
+  import_refs?: string[] | null;
 }
 
 export interface SplitPart {
@@ -163,6 +169,17 @@ interface FinanceContextType {
   loading: boolean;
   addTransaction: (t: Omit<Transaction, "id">) => Promise<void>;
   addTransactionsBulk: (t: Omit<Transaction, "id">[]) => Promise<void>;
+  /** Busca direto no banco as transações entre duas datas (inclusive). Usado
+   * pela importação de extrato pra checar duplicata contra o que está
+   * gravado de fato — o estado local pode estar desatualizado (outra aba,
+   * outro aparelho) ou incompleto. */
+  fetchTransactionsInRange: (from: string, to: string) => Promise<Transaction[]>;
+  /** Transações que já representam alguma destas linhas de extrato
+   * (import_refs) — em qualquer data: um reembolso deste mês pode ter sido
+   * abatido de uma compra do mês passado. */
+  fetchTransactionsByImportRefs: (refs: string[]) => Promise<Transaction[]>;
+  /** Pagamentos de fatura direto do banco (mesmo motivo do de cima). */
+  fetchInvoicePayments: () => Promise<InvoicePayment[]>;
   updateTransaction: (t: Transaction) => Promise<void>;
   deleteTransaction: (id: string) => Promise<void>;
   /** Define a mesma forma de pagamento em várias transações de uma vez (ex:
@@ -625,6 +642,24 @@ function isMissingTableError(error: { code?: string } | null): boolean {
   return error?.code === "PGRST205" || error?.code === "42P01";
 }
 
+/** Coluna que o código usa mas o banco ainda não tem (migração do
+ * schema.sql não rodada): PGRST204 no insert/update, 42703 no filtro. */
+function isMissingColumnError(error: { code?: string } | null): boolean {
+  return error?.code === "PGRST204" || error?.code === "42703";
+}
+
+/** Colunas da memória da importação — opcionais: sem a migração rodada, a
+ * transação é gravada sem elas em vez de a importação inteira falhar. */
+function withoutImportMemory<T extends Partial<Transaction>>(row: T): T {
+  const rest = { ...row };
+  delete rest.bank_description;
+  delete rest.import_refs;
+  return rest;
+}
+
+const IMPORT_MEMORY_MISSING_MESSAGE =
+  "Importado, mas sem a memória de nomes/duplicatas: rode a migração mais recente do supabase/schema.sql no Supabase.";
+
 function mapRecurringTransaction(row: RecurringTransactionRow): RecurringTransaction {
   return {
     id: row.id,
@@ -937,7 +972,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       const user = await requireUser();
 
       const rows = transactions.map((t) => ({ ...t, user_id: user.id }));
-      const { data, error } = await supabase.from("transactions").insert(rows).select("*");
+      let { data, error } = await supabase.from("transactions").insert(rows).select("*");
+      if (error && isMissingColumnError(error) && rows.some((r) => r.bank_description !== undefined || r.import_refs !== undefined)) {
+        ({ data, error } = await supabase.from("transactions").insert(rows.map(withoutImportMemory)).select("*"));
+        if (!error) toast.warning(IMPORT_MEMORY_MISSING_MESSAGE);
+      }
 
       if (error) {
         console.error("Erro ao importar transações:", error);
@@ -948,15 +987,59 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       setTransactions((prev) => [...(data as Transaction[]), ...prev]);
     },
 
+    fetchTransactionsInRange: async (from, to) => {
+      const user = await requireUser();
+      const { data, error } = await supabase
+        .from("transactions")
+        .select("*")
+        .eq("user_id", user.id)
+        .gte("date", from)
+        .lte("date", to);
+
+      if (error) {
+        console.error("Erro ao buscar transações do período:", error);
+        throw error;
+      }
+      return data as Transaction[];
+    },
+
+    fetchTransactionsByImportRefs: async (refs) => {
+      if (refs.length === 0) return [];
+      const user = await requireUser();
+      const { data, error } = await supabase
+        .from("transactions")
+        .select("*")
+        .eq("user_id", user.id)
+        .overlaps("import_refs", refs);
+
+      if (error) {
+        // Sem a migração não existe import_refs: nenhuma linha foi marcada.
+        if (isMissingColumnError(error)) return [];
+        console.error("Erro ao buscar transações importadas:", error);
+        throw error;
+      }
+      return data as Transaction[];
+    },
+
+    fetchInvoicePayments: async () => {
+      const user = await requireUser();
+      const { data, error } = await supabase.from("card_invoice_payments").select("*").eq("user_id", user.id);
+      if (error) {
+        // Banco ainda sem a tabela de cartões: não há pagamento nenhum.
+        if (isMissingTableError(error)) return [];
+        console.error("Erro ao buscar pagamentos de fatura:", error);
+        throw error;
+      }
+      return (data as InvoicePaymentRow[]).map(mapInvoicePayment);
+    },
+
     updateTransaction: async (transaction) => {
       const user = await requireUser();
 
       const { id, ...payload } = transaction;
-      const { error } = await supabase
-        .from("transactions")
-        .update(payload)
-        .eq("id", id)
-        .eq("user_id", user.id);
+      const update = (values: typeof payload) => supabase.from("transactions").update(values).eq("id", id).eq("user_id", user.id);
+      let { error } = await update(payload);
+      if (error && isMissingColumnError(error)) ({ error } = await update(withoutImportMemory(payload)));
 
       if (error) {
         console.error("Erro ao atualizar transação:", error);

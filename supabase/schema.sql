@@ -572,5 +572,24 @@ alter table public.recurring_transactions add constraint recurring_transactions_
 create index if not exists recurring_transactions_user_card_idx
   on public.recurring_transactions(user_id, card_id) where card_id is not null;
 
+-- ============================================================================
+-- MIGRAÇÃO: memória da importação de extrato
+-- ============================================================================
+
+-- Nome do estabelecimento como veio do banco ("Manoel Marcos Rodrig"), já
+-- limpo. É por ele que a importação reconhece o mesmo lugar no próximo
+-- extrato e repete o nome/categoria que o usuário deu ("Salgado almoço",
+-- Alimentação). null = transação lançada à mão.
+alter table public.transactions add column if not exists bank_description text;
+
+-- "Impressões digitais" das linhas do extrato que esta transação representa
+-- (data|tipo|centavos|estabelecimento). Normalmente uma; mais de uma quando
+-- um reembolso foi abatido dela (a compra + o Pix do amigo). É o que impede
+-- importar a mesma linha duas vezes mesmo depois do valor mudar.
+alter table public.transactions add column if not exists import_refs text[];
+
+create index if not exists transactions_import_refs_idx
+  on public.transactions using gin (import_refs) where import_refs is not null;
+
 -- Faz a API do Supabase enxergar as tabelas/colunas novas na hora.
 notify pgrst, 'reload schema';
