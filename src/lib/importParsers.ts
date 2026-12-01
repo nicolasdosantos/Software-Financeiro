@@ -1,4 +1,5 @@
 import type { TransactionType } from "../app/context/FinanceContext";
+import type { PaymentMethod } from "./paymentMethods";
 
 export interface ParsedTransaction {
   date: string; // "YYYY-MM-DD"
@@ -207,4 +208,29 @@ export function buildTransactionsFromCsv(rows: string[][], mapping: CsvColumnMap
   }
 
   return results;
+}
+
+// Regras de palpite da forma de pagamento pela descrição do extrato, na
+// ordem em que são testadas (a primeira que bater vence). A ordem importa:
+// "TRANSFERENCIA PIX" precisa cair em Pix antes da regra de transferência, e
+// "PAGAMENTO BOLETO" em boleto antes de qualquer regra genérica.
+const PAYMENT_METHOD_RULES: { method: PaymentMethod; pattern: RegExp }[] = [
+  { method: "pix", pattern: /\bPIX\b/ },
+  { method: "boleto", pattern: /\bBOLETO\b|\bPAG(AMEN)?TO?\.? (DE )?TITULO\b/ },
+  { method: "cash", pattern: /\bSAQUE\b/ },
+  { method: "transfer", pattern: /\bTED\b|\bDOC\b|\bTRANSF/ },
+  { method: "credit", pattern: /\bCOMPRA (NO |COM )?(CARTAO )?(DE )?CREDITO\b|\bCARTAO DE CREDITO\b/ },
+  { method: "debit", pattern: /\bCOMPRA (NO |COM )?(CARTAO )?(DE )?DEBITO\b|\bCARTAO DE DEBITO\b|\bDEBITO VISA\b|\bELO DEBITO\b|\bVISA ELECTRON\b|\bMAESTRO\b|\bCOMPRA CARTAO\b/ },
+];
+
+/**
+ * Palpite da forma de pagamento a partir da descrição de uma linha de
+ * extrato ("PIX ENVIADO FULANO" -> pix, "COMPRA CARTAO DEB MERCADO" ->
+ * débito). null quando nada bate com segurança — melhor deixar "não
+ * informado" do que chutar errado. É só uma sugestão: a prévia da importação
+ * deixa corrigir linha por linha (ou todas de uma vez) antes de gravar.
+ */
+export function guessPaymentMethod(description: string): PaymentMethod | null {
+  const normalized = stripAccents(description.toUpperCase());
+  return PAYMENT_METHOD_RULES.find((rule) => rule.pattern.test(normalized))?.method ?? null;
 }

@@ -13,6 +13,7 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "./ui/select";
 import { EmptyState } from "./shared/EmptyState";
+import { getPaymentMethodInfo, PAYMENT_METHODS, sumByPaymentMethod, UNSPECIFIED_PAYMENT_METHOD } from "../../lib/paymentMethods";
 
 // Antes eram hex fixos (#141828/#2a2f45/#8892b0) — ficavam corretos no tema
 // escuro, mas essas constantes estilizam praticamente todos os painéis desta
@@ -77,6 +78,23 @@ export function Charts() {
   });
 
   // 🟡 pizza categorias
+  // Mesma divisão do widget do Dashboard, mas acompanhando o mês desta tela.
+  // "Não informado" fica por último: não é uma forma, é o que falta classificar.
+  const paymentSpend = sumByPaymentMethod(safeTransactions, selectedMonth);
+  const paymentPieData = [
+    ...PAYMENT_METHODS
+      .filter(m => (paymentSpend[m.id] ?? 0) > 0)
+      .map(m => ({ id: m.id, name: m.label, icon: m.icon, color: m.color, value: paymentSpend[m.id] ?? 0 }))
+      .sort((a, b) => b.value - a.value),
+    ...((paymentSpend[UNSPECIFIED_PAYMENT_METHOD] ?? 0) > 0
+      ? [(() => {
+          const info = getPaymentMethodInfo(null);
+          return { id: info.id, name: info.label, icon: info.icon, color: info.color, value: paymentSpend[UNSPECIFIED_PAYMENT_METHOD] ?? 0 };
+        })()]
+      : []),
+  ];
+  const paymentPieTotal = paymentPieData.reduce((sum, d) => sum + d.value, 0);
+
   const catSpend = sumExpensesByCategory(safeTransactions, selectedMonth);
 
   const pieData = Object.entries(catSpend).map(([id, value]) => {
@@ -337,6 +355,51 @@ export function Charts() {
             )}
           </motion.div>
         </div>
+      </div>
+
+      {/* FORMA DE PAGAMENTO */}
+      <div style={{ background: PANEL_BACKGROUND, padding: 16, borderRadius: 12 }}>
+        <h3 style={{ color: "var(--foreground)" }}>Gastos por forma de pagamento</h3>
+        {paymentPieData.length === 0 ? (
+          <div className="flex items-center justify-center rounded-xl mt-3" style={{ height: 180, background: "var(--secondary)" }}>
+            <EmptyState icon="💳" title="Sem despesas neste mês" compact />
+          </div>
+        ) : (
+          <div className="flex flex-col md:flex-row md:items-center gap-4">
+            <div className="md:w-[260px] shrink-0">
+              <ResponsiveContainer width="100%" height={220}>
+                <PieChart>
+                  <Pie data={paymentPieData} dataKey="value" nameKey="name" outerRadius={86} innerRadius={48} paddingAngle={3}>
+                    {paymentPieData.map(d => (
+                      <Cell key={d.id} fill={d.color} stroke={PANEL_BACKGROUND} strokeWidth={1} />
+                    ))}
+                  </Pie>
+                  <Tooltip {...tooltipStyle} />
+                </PieChart>
+              </ResponsiveContainer>
+            </div>
+            <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {paymentPieData.map(item => (
+                <div key={item.id} className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl"
+                  style={{ background: "var(--secondary)", border: "1px solid var(--border)" }}>
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span className="w-2 h-2 rounded-full shrink-0" style={{ background: item.color }} />
+                    <span aria-hidden="true">{item.icon}</span>
+                    <span className="truncate" style={{ color: "var(--foreground)", fontSize: "0.82rem", fontWeight: 500 }}>{item.name}</span>
+                  </span>
+                  <span className="shrink-0 text-right">
+                    <span style={{ color: "var(--foreground)", fontSize: "0.8rem", fontFamily: "var(--font-mono)", fontWeight: 700 }}>
+                      {formatCurrency(item.value)}
+                    </span>
+                    <span className="ml-2" style={{ color: MUTED_TEXT, fontSize: "0.72rem" }}>
+                      {paymentPieTotal > 0 ? ((item.value / paymentPieTotal) * 100).toFixed(0) : 0}%
+                    </span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* LINE CHART */}
