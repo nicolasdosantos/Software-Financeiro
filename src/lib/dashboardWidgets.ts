@@ -15,6 +15,7 @@ export const DASHBOARD_WIDGETS: DashboardWidget[] = [
   { id: "charts", label: "Gráficos (Evolução + Categorias)" },
   { id: "goals", label: "Progresso de Metas" },
   { id: "budget", label: "Orçamento do Mês" },
+  { id: "payments", label: "Gastos por Forma de Pagamento" },
   { id: "recent", label: "Últimas transações" },
 ];
 

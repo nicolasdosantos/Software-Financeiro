@@ -3,6 +3,7 @@ import { motion } from "motion/react";
 import { Download, CheckCircle } from "lucide-react";
 import { toast } from "sonner";
 import { useFinance, formatCurrency, getMonthName, getMonthTotals, toLocalDate, getDistinctMonths, sumExpensesByCategory } from "../context/FinanceContext";
+import { getPaymentMethodInfo } from "../../lib/paymentMethods";
 import { Skeleton } from "./ui/skeleton";
 
 function ReportsSkeleton() {
@@ -160,6 +161,7 @@ export function Reports() {
           <td>${toLocalDate(tx.date).toLocaleDateString("pt-BR")}</td>
           <td>${escapeHtml(tx.description)}</td>
           <td>${escapeHtml(getCategoryName(tx.category))}</td>
+          <td>${escapeHtml(getPaymentMethodInfo(tx.payment_method).label)}</td>
           <td>${tx.type === "income" ? "Receita" : "Despesa"}</td>
           <td class="${tx.type === "income" ? "income" : "expense"}">${tx.type === "income" ? "+" : "-"}${formatCurrency(tx.amount)}</td>
         </tr>
@@ -185,8 +187,8 @@ export function Reports() {
       `${summaryCards(stats)}
       <h2>Transações</h2>
       <table>
-        <thead><tr><th>Data</th><th>Descrição</th><th>Categoria</th><th>Tipo</th><th>Valor</th></tr></thead>
-        <tbody>${transactionRows(stats.txs) || `<tr><td colspan="5" class="muted">Nenhuma transação no período.</td></tr>`}</tbody>
+        <thead><tr><th>Data</th><th>Descrição</th><th>Categoria</th><th>Forma de pagamento</th><th>Tipo</th><th>Valor</th></tr></thead>
+        <tbody>${transactionRows(stats.txs) || `<tr><td colspan="6" class="muted">Nenhuma transação no período.</td></tr>`}</tbody>
       </table>`
     );
 
@@ -204,6 +206,7 @@ export function Reports() {
       Data: toLocalDate(tx.date).toLocaleDateString("pt-BR"),
       Descrição: tx.description,
       Categoria: getCategoryName(tx.category),
+      "Forma de pagamento": getPaymentMethodInfo(tx.payment_method).label,
       Tipo: tx.type === "income" ? "Receita" : "Despesa",
       Valor: tx.type === "income" ? tx.amount : -tx.amount,
     }));
@@ -257,8 +260,8 @@ export function Reports() {
           }
         };
 
-        // Coluna Valor
-        if (C === 4 && typeof cell.v === "number") {
+        // Coluna Valor (a última — índice 5 desde que "Forma de pagamento" entrou)
+        if (C === 5 && typeof cell.v === "number") {
           cell.s = {
             ...cell.s,
             font: {
@@ -276,6 +279,7 @@ export function Reports() {
     ws["!cols"] = [
       { wch: 15 },
       { wch: 35 },
+      { wch: 20 },
       { wch: 20 },
       { wch: 15 },
       { wch: 18 },

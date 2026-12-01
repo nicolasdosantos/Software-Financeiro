@@ -3,6 +3,7 @@ import type { User } from "@supabase/supabase-js";
 import { toast } from "sonner";
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "./AuthContext";
+import type { PaymentMethod } from "../../lib/paymentMethods";
 
 export type TransactionType = "income" | "expense";
 
@@ -28,6 +29,9 @@ export interface Transaction {
    * ser a categoria de nenhuma parte individual. null = sem categoria
    * principal definida (mostra um ícone genérico na lista). */
   split_main_category?: string | null;
+  /** Como foi paga (Pix, crédito, débito...). null = não informado — o valor
+   * de toda transação lançada antes desse campo existir. */
+  payment_method?: PaymentMethod | null;
 }
 
 export interface SplitPart {
@@ -53,6 +57,8 @@ export interface NewSplitTransaction {
   /** Categoria "guarda-chuva" da compra inteira — opcional, só pra dar um
    * ícone/cor coerente à linha-resumo na lista de Transações. */
   mainCategoryId?: string | null;
+  /** Uma compra só = uma forma de pagamento só: vale igual pra todas as partes. */
+  paymentMethod?: PaymentMethod | null;
 }
 
 /** null = recorrente indefinida (repete todo mês até ser cancelada);
@@ -68,6 +74,8 @@ export interface RecurringTransaction {
   installmentsTotal: number | null;
   lastGeneratedDate: string;
   active: boolean;
+  /** Repassada a cada ocorrência gerada pela série. null = não informado. */
+  paymentMethod: PaymentMethod | null;
 }
 
 export interface Category {
@@ -126,6 +134,7 @@ export interface NewRecurringTransaction {
   startDate: string;
   /** null/undefined = recorrente indefinida; N (>1) = parcelado em N vezes. */
   installmentsTotal?: number | null;
+  paymentMethod?: PaymentMethod | null;
 }
 
 interface FinanceContextType {
@@ -140,6 +149,9 @@ interface FinanceContextType {
   addTransactionsBulk: (t: Omit<Transaction, "id">[]) => Promise<void>;
   updateTransaction: (t: Transaction) => Promise<void>;
   deleteTransaction: (id: string) => Promise<void>;
+  /** Define a mesma forma de pagamento em várias transações de uma vez (ex:
+   * preencher as antigas, que ficaram como "não informado"). */
+  setPaymentMethodBulk: (ids: string[], method: PaymentMethod | null) => Promise<void>;
   addRecurringTransaction: (r: NewRecurringTransaction) => Promise<void>;
   cancelRecurringTransaction: (id: string) => Promise<void>;
   addSplitTransaction: (s: NewSplitTransaction) => Promise<void>;
@@ -208,6 +220,7 @@ type RecurringTransactionRow = {
   installments_total: number | null;
   last_generated_date: string;
   active: boolean;
+  payment_method: PaymentMethod | null;
 };
 
 const DEFAULT_CATEGORIES: Category[] = [
@@ -513,6 +526,16 @@ export function getFinancialInsights(
   return insights.slice(0, MAX_INSIGHTS);
 }
 
+/**
+ * Campo `payment_method` pra um insert — só incluído quando há uma forma
+ * escolhida. Sem forma, a coluna fica de fora do insert (o banco grava null
+ * do mesmo jeito), o que mantém criar recorrência/compra dividida
+ * funcionando mesmo num banco onde a migração da coluna ainda não rodou.
+ */
+function paymentMethodColumn(method: PaymentMethod | null | undefined): { payment_method?: PaymentMethod } {
+  return method ? { payment_method: method } : {};
+}
+
 function mapRecurringTransaction(row: RecurringTransactionRow): RecurringTransaction {
   return {
     id: row.id,
@@ -525,6 +548,8 @@ function mapRecurringTransaction(row: RecurringTransactionRow): RecurringTransac
     installmentsTotal: row.installments_total,
     lastGeneratedDate: row.last_generated_date,
     active: row.active,
+    // `?? null`: linhas lidas antes da migração rodar não trazem a coluna.
+    paymentMethod: row.payment_method ?? null,
   };
 }
 
@@ -661,6 +686,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         date: addMonths(series.lastGeneratedDate, i + 1),
         notes: series.notes,
         recurring_id: series.id,
+        ...paymentMethodColumn(series.paymentMethod),
         user_id: authUser.id,
       }));
 
@@ -852,6 +878,38 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       setTransactions((prev) => prev.filter((item) => item.id !== id));
     },
 
+    setPaymentMethodBulk: async (ids, method) => {
+      if (ids.length === 0) return;
+      const user = await requireUser();
+
+      // Em lotes: os ids vão na URL do PostgREST (filtro `in`), e uma lista
+      // de centenas de UUIDs numa requisição só pode passar do limite de
+      // tamanho de URL. 100 por vez fica bem longe disso.
+      const BATCH_SIZE = 100;
+      const updated = new Set<string>();
+      for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+        const batch = ids.slice(i, i + BATCH_SIZE);
+        const { error } = await supabase
+          .from("transactions")
+          .update({ payment_method: method })
+          .in("id", batch)
+          .eq("user_id", user.id);
+
+        if (error) {
+          console.error("Erro ao definir forma de pagamento em lote:", error);
+          toast.error(updated.size > 0
+            ? `Só ${updated.size} de ${ids.length} transações foram atualizadas. Tente de novo para as restantes.`
+            : "Não foi possível atualizar a forma de pagamento.");
+          // Reflete na tela o que de fato foi gravado antes do erro.
+          setTransactions((prev) => prev.map((t) => updated.has(t.id) ? { ...t, payment_method: method } : t));
+          throw error;
+        }
+        batch.forEach((id) => updated.add(id));
+      }
+
+      setTransactions((prev) => prev.map((t) => updated.has(t.id) ? { ...t, payment_method: method } : t));
+    },
+
     addRecurringTransaction: async (input) => {
       const user = await requireUser();
 
@@ -877,6 +935,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           installments_total: installmentsTotal,
           last_generated_date: lastDate,
           active: installmentsTotal === null,
+          ...paymentMethodColumn(input.paymentMethod),
         })
         .select("*")
         .single();
@@ -898,6 +957,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         notes: input.notes || null,
         recurring_id: series.id,
         installment_number: installmentsTotal ? i + 1 : null,
+        ...paymentMethodColumn(input.paymentMethod),
         user_id: user.id,
       }));
 
@@ -957,6 +1017,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         date: input.date,
         split_group_id: splitGroupId,
         split_main_category: input.mainCategoryId || null,
+        ...paymentMethodColumn(input.paymentMethod),
         user_id: user.id,
       }));
 

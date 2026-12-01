@@ -422,3 +422,51 @@ alter policy "update_own_transactions" on public.transactions
 -- inteira pra decidir o que cascatear (ON DELETE CASCADE), em vez de usar
 -- um índice.
 create index if not exists recurring_transactions_user_category_idx on public.recurring_transactions(user_id, category_id);
+
+-- ============================================================================
+-- MIGRAÇÃO: colunas que o app já usa mas não estavam registradas aqui
+-- ============================================================================
+
+-- Estas duas colunas já existem no banco de produção (foram criadas direto
+-- no Supabase junto com as features de acúmulo de sobra e de compra
+-- dividida), mas nunca tinham entrado neste arquivo. Sem elas, um banco novo
+-- montado só a partir do schema.sql quebraria o carregamento de orçamentos
+-- e a criação de compras divididas. "if not exists" = seguro rodar de novo
+-- num banco que já tem as colunas.
+
+-- "YYYY-MM" a partir do qual a sobra do orçamento acumula pro mês seguinte;
+-- null = acúmulo desligado. Só é usada na linha padrão (month = '').
+alter table public.budgets add column if not exists rollover_since text;
+
+-- Categoria "guarda-chuva" de uma compra dividida, igual em todas as partes
+-- do grupo (split_group_id); null = sem categoria principal.
+alter table public.transactions add column if not exists split_main_category text;
+
+-- ============================================================================
+-- MIGRAÇÃO: forma de pagamento (Pix, crédito, débito, dinheiro...)
+-- ============================================================================
+
+-- Como cada transação foi paga. null = "não informado" — é o valor de todas
+-- as transações que já existiam antes desta coluna, então nada do que já
+-- está lançado muda e o app antigo continua funcionando normalmente mesmo
+-- com a coluna já criada (ele simplesmente não lê nem grava esse campo).
+--   pix      -> Pix
+--   credit   -> cartão de crédito (inclui "Pix no crédito": o dinheiro só
+--               sai quando a fatura é paga, então conta como crédito)
+--   debit    -> cartão de débito
+--   cash     -> dinheiro
+--   boleto   -> boleto
+--   transfer -> transferência (TED/DOC)
+alter table public.transactions add column if not exists payment_method text;
+
+alter table public.transactions drop constraint if exists transactions_payment_method_check;
+alter table public.transactions add constraint transactions_payment_method_check
+  check (payment_method is null or payment_method in ('pix', 'credit', 'debit', 'cash', 'boleto', 'transfer'));
+
+-- A série recorrente/parcelada guarda a forma de pagamento pra repassar a
+-- cada ocorrência que gerar (ex: assinatura sempre no crédito).
+alter table public.recurring_transactions add column if not exists payment_method text;
+
+alter table public.recurring_transactions drop constraint if exists recurring_transactions_payment_method_check;
+alter table public.recurring_transactions add constraint recurring_transactions_payment_method_check
+  check (payment_method is null or payment_method in ('pix', 'credit', 'debit', 'cash', 'boleto', 'transfer'));

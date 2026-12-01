@@ -8,6 +8,7 @@ import type { PieSectorDataItem } from "recharts/types/polar/Pie";
 import {
   TrendingUp, TrendingDown, Wallet, PiggyBank, ArrowUpRight, ArrowDownRight, Eye, EyeOff, Sparkles,
   Settings2, GripVertical, ChevronUp, ChevronDown, Target, CircleDollarSign, Lightbulb, AlertTriangle, Info,
+  CreditCard,
 } from "lucide-react";
 import {
   useFinance, formatCurrency, getMonthName, getMonthTotals, getShortMonthName, toLocalDate,
@@ -16,6 +17,7 @@ import {
 } from "../context/FinanceContext";
 import type { InsightKind } from "../context/FinanceContext";
 import { useUser } from "../../hooks/useUser";
+import { getPaymentMethodInfo, PAYMENT_METHODS, sumByPaymentMethod, UNSPECIFIED_PAYMENT_METHOD } from "../../lib/paymentMethods";
 import { supabase } from "../../lib/supabase";
 import { toast } from "sonner";
 import { useNavigate } from "react-router-dom";
@@ -208,6 +210,22 @@ export function Dashboard() {
       despesas: exp,
     };
   });
+
+  // Gastos do mês por forma de pagamento — da maior pra menor, com "Não
+  // informado" sempre por último (não é uma forma de verdade, só o que falta
+  // classificar).
+  const paymentSpend = sumByPaymentMethod(transactions, currentMonth);
+  const paymentTotal = Object.values(paymentSpend).reduce((s, v) => s + (v ?? 0), 0);
+  const paymentRows = [
+    ...PAYMENT_METHODS
+      .filter(m => (paymentSpend[m.id] ?? 0) > 0)
+      .map(m => ({ info: getPaymentMethodInfo(m.id), value: paymentSpend[m.id] ?? 0 }))
+      .sort((a, b) => b.value - a.value),
+    ...((paymentSpend[UNSPECIFIED_PAYMENT_METHOD] ?? 0) > 0
+      ? [{ info: getPaymentMethodInfo(null), value: paymentSpend[UNSPECIFIED_PAYMENT_METHOD] ?? 0 }]
+      : []),
+  ];
+  const hasAnyPaymentMethod = paymentRows.some(r => r.info.id !== UNSPECIFIED_PAYMENT_METHOD);
 
   const catSpend = sumExpensesByCategory(transactions, pieMonth);
   const catSpendEntries = Object.entries(catSpend).map(([id, value]) => {
@@ -667,6 +685,57 @@ export function Dashboard() {
                     <p className="mt-2" style={{ color: "var(--red)", fontSize: "0.75rem" }}>Você já passou do orçamento definido este mês.</p>
                   )}
                 </>
+              )}
+            </motion.div>
+          ),
+          payments: (
+            <motion.div
+              initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.48 }}
+              className="rounded-2xl p-4 sm:p-5"
+              style={{ background: "var(--card)", border: "1px solid var(--border)" }}
+            >
+              <div className="flex items-center justify-between mb-4 gap-2">
+                <h3 className="flex items-center gap-2" style={{ color: "var(--foreground)", fontWeight: 600 }}>
+                  <CreditCard size={16} style={{ color: "var(--primary)" }} /> Gastos por Forma de Pagamento
+                </h3>
+                <span className="shrink-0" style={{ color: "var(--muted-foreground)", fontSize: "0.75rem" }}>
+                  {getMonthName(currentMonth)}
+                </span>
+              </div>
+              {paymentRows.length === 0 ? (
+                <EmptyState icon="💳" title="Nenhum gasto neste mês" subtitle="Os gastos aparecem aqui separados por Pix, cartão, dinheiro..." compact />
+              ) : (
+                <div className="space-y-3">
+                  {paymentRows.map(({ info, value }) => {
+                    const pct = paymentTotal ? (value / paymentTotal) * 100 : 0;
+                    return (
+                      <div key={info.id}>
+                        <div className="flex items-center justify-between mb-1.5 gap-2">
+                          <span className="flex items-center gap-1.5 min-w-0 text-sm" style={{ color: "var(--foreground)" }}>
+                            <span className="shrink-0" aria-hidden="true">{info.icon}</span>
+                            <span className="truncate">{info.label}</span>
+                          </span>
+                          <span className="shrink-0 flex items-center gap-2">
+                            <span style={{ color: "var(--muted-foreground)", fontSize: "0.72rem" }}>{pct.toFixed(0)}%</span>
+                            <span style={{ color: "var(--foreground)", fontSize: "0.8rem", fontWeight: 600, fontFamily: "var(--font-mono)" }}>
+                              {hideValues ? "••••" : formatCurrency(value)}
+                            </span>
+                          </span>
+                        </div>
+                        <div className="w-full h-2 rounded-full overflow-hidden" style={{ background: "var(--secondary)" }}>
+                          <motion.div initial={{ width: 0 }} animate={{ width: `${pct}%` }} transition={{ duration: 0.8, ease: "easeOut" }}
+                            className="h-full rounded-full" style={{ background: info.color }} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {!hasAnyPaymentMethod && (
+                    <p style={{ color: "var(--muted-foreground)", fontSize: "0.75rem" }}>
+                      Escolha a forma de pagamento ao lançar uma transação — ou use &quot;Forma em lote&quot; em Transações
+                      para classificar as antigas.
+                    </p>
+                  )}
+                </div>
               )}
             </motion.div>
           ),
