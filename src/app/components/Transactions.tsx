@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "motion/react";
@@ -14,6 +14,7 @@ import {
 import type { PaymentMethod, PaymentMethodKey } from "../../lib/paymentMethods";
 import { formatInvoiceMonth, getInvoiceMonthForDate, getInvoicePeriod } from "../../lib/cards";
 import type { Card } from "../../lib/cards";
+import { splitGroupParts, getTransactionIndex } from "../../lib/financeIndex";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { useOpenAddFromNav } from "../hooks/useOpenAddFromNav";
 import { Modal } from "./shared/Modal";
@@ -62,6 +63,27 @@ const PAGE_SIZE_OPTIONS = [5, 10, 15] as const;
 /** "all" = sem paginação, mostra tudo que passou nos filtros de uma vez. */
 type PageSize = typeof PAGE_SIZE_OPTIONS[number] | "all";
 const DEFAULT_PAGE_SIZE: PageSize = 10;
+/** "Todas": em vez de desenhar milhares de linhas de uma vez (trava o
+ * navegador), mostra blocos deste tamanho conforme a rolagem chega ao fim. */
+const INFINITE_SCROLL_STEP = 50;
+
+/** Comparador de texto reaproveitado — localeCompare(..., "pt-BR") cria um
+ * comparador novo a cada chamada e fica lento ordenando milhares de itens. */
+const collator = new Intl.Collator("pt-BR");
+
+/** Páginas a mostrar na paginação: primeira, última e vizinhas da atual,
+ * com "…" nos buracos — nunca um botão por página (com milhares de
+ * transações seriam milhares de botões). */
+function pageWindow(page: number, totalPages: number): (number | "gap")[] {
+  const pages = new Set([1, totalPages, page - 1, page, page + 1].filter(p => p >= 1 && p <= totalPages));
+  const sorted = [...pages].sort((a, b) => a - b);
+  const result: (number | "gap")[] = [];
+  sorted.forEach((p, i) => {
+    if (i > 0 && p - sorted[i - 1] > 1) result.push("gap");
+    result.push(p);
+  });
+  return result;
+}
 
 type SortKey = "date" | "amount" | "description" | "category";
 
@@ -98,7 +120,7 @@ function canCancelRecurring(tx: Transaction, recurringTransactions: RecurringTra
  * existe "tabela do grupo", só o split_group_id em comum). */
 function getSplitBadge(tx: Transaction, transactions: Transaction[]): string | null {
   if (!tx.split_group_id) return null;
-  const partCount = transactions.filter(t => t.split_group_id === tx.split_group_id).length;
+  const partCount = splitGroupParts(transactions, tx.split_group_id).length;
   // Se sobrou só 1 parte (as outras foram apagadas depois), não faz mais
   // sentido rotular como "dividida" — virou uma transação avulsa normal.
   if (partCount < 2) return null;
@@ -134,6 +156,16 @@ const SPLIT_DISPLAY_MODE_OPTIONS: { value: SplitDisplayMode; label: string; titl
 function buildListRows(list: Transaction[], mode: SplitDisplayMode): ListRow[] {
   if (mode === "separated") return list.map(tx => ({ kind: "tx", tx }));
 
+  // Partes de cada grupo numa passada só (antes era um filter da lista
+  // inteira por grupo — quadrático com muitas compras divididas).
+  const partsByGroup = new Map<string, Transaction[]>();
+  for (const tx of list) {
+    if (!tx.split_group_id) continue;
+    const parts = partsByGroup.get(tx.split_group_id);
+    if (parts) parts.push(tx);
+    else partsByGroup.set(tx.split_group_id, [tx]);
+  }
+
   const rows: ListRow[] = [];
   const seenGroups = new Set<string>();
   for (const tx of list) {
@@ -145,7 +177,7 @@ function buildListRows(list: Transaction[], mode: SplitDisplayMode): ListRow[] {
     // Só agrupa partes que também passaram nos filtros ativos — um filtro de
     // categoria, por exemplo, pode deixar só 1 parte visível, e nesse caso
     // não faz sentido mostrar como "grupo".
-    const parts = list.filter(t => t.split_group_id === tx.split_group_id);
+    const parts = partsByGroup.get(tx.split_group_id)!;
     if (parts.length < 2) {
       rows.push({ kind: "tx", tx });
       continue;
@@ -828,6 +860,64 @@ export function Transactions() {
   const [cancelingRecurringId, setCancelingRecurringId] = useState<string | null>(null);
   const { pendingIds: pendingDeleteIds, requestDelete: requestDeleteTransaction } = useUndoableDelete(deleteTransaction);
 
+  // Tudo que depende da lista inteira fica em useMemo: abrir um modal,
+  // expandir um grupo etc. não refaz filtro/ordenação de milhares de linhas.
+  // A busca usa o valor "adiado" (useDeferredValue): a digitação responde
+  // na hora e a lista acompanha logo em seguida, sem travar o campo.
+  const deferredSearch = useDeferredValue(search);
+  const filtered = useMemo(() => {
+    const query = deferredSearch.toLowerCase();
+    const categoryName = new Map(categories.map(c => [c.id, c.name]));
+    return transactions.filter(t => {
+      if (pendingDeleteIds.has(t.id)) return false;
+      if (filterType !== "all" && t.type !== filterType) return false;
+      if (filterCategory !== "all" && t.category !== filterCategory) return false;
+      if (filterMonth !== "all" && !t.date.startsWith(filterMonth)) return false;
+      if (filterPayment !== "all" && paymentKeyOf(t) !== filterPayment) return false;
+      if (dateFrom && t.date < dateFrom) return false;
+      if (dateTo && t.date > dateTo) return false;
+      if (query && !t.description.toLowerCase().includes(query)) return false;
+      return true;
+    }).sort((a, b) => {
+      let result: number;
+      if (sortBy === "date") result = a.date.localeCompare(b.date);
+      else if (sortBy === "amount") result = a.amount - b.amount;
+      else if (sortBy === "description") result = collator.compare(a.description, b.description);
+      else result = collator.compare(categoryName.get(a.category) || "", categoryName.get(b.category) || "");
+      return sortDir === "asc" ? result : -result;
+    });
+  }, [transactions, categories, pendingDeleteIds, filterType, filterCategory, filterMonth, filterPayment, dateFrom, dateTo, deferredSearch, sortBy, sortDir]);
+
+  const rows = useMemo(() => buildListRows(filtered, splitDisplayMode), [filtered, splitDisplayMode]);
+  const months = useMemo(() => getDistinctMonths(transactions).reverse(), [transactions]);
+  // Soma do que está filtrado — responde direto "quanto gastei no Pix em
+  // novembro" escolhendo os dois filtros, sem precisar ir pros gráficos.
+  const { filteredExpense, filteredIncome } = useMemo(() => {
+    let expense = 0;
+    let income = 0;
+    for (const t of filtered) {
+      if (t.type === "expense") expense += t.amount;
+      else if (t.type === "income") income += t.amount;
+    }
+    return { filteredExpense: expense, filteredIncome: income };
+  }, [filtered]);
+
+  // Rolagem infinita do "Todas": volta pro primeiro bloco quando a lista
+  // muda (filtro, busca, ordenação) e carrega o próximo quando o marcador
+  // no fim da lista aparece na tela.
+  const [visibleCount, setVisibleCount] = useState(INFINITE_SCROLL_STEP);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { setVisibleCount(INFINITE_SCROLL_STEP); }, [rows, pageSize]);
+  useEffect(() => {
+    const sentinel = loadMoreRef.current;
+    if (pageSize !== "all" || !sentinel) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some(e => e.isIntersecting)) setVisibleCount(count => Math.min(count + INFINITE_SCROLL_STEP, rows.length));
+    }, { rootMargin: "400px" });
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [pageSize, rows.length, visibleCount, loading]);
+
   if (loading) return <TransactionsSkeleton />;
 
   function toggleSort(key: SortKey) {
@@ -840,7 +930,7 @@ export function Transactions() {
   }
 
   const hasCustomFilters = search !== "" || filterType !== "all" || filterCategory !== "all" || filterMonth !== "all" || filterPayment !== "all" || dateFrom !== "" || dateTo !== "";
-  const hasSplitTransactions = transactions.some(t => t.split_group_id);
+  const hasSplitTransactions = getTransactionIndex(transactions).bySplitGroup.size > 0;
 
   function clearFilters() {
     setSearch("");
@@ -853,38 +943,10 @@ export function Transactions() {
     setPage(1);
   }
 
-  const filtered = transactions.filter(t => {
-    if (pendingDeleteIds.has(t.id)) return false;
-    if (filterType !== "all" && t.type !== filterType) return false;
-    if (filterCategory !== "all" && t.category !== filterCategory) return false;
-    if (filterMonth !== "all" && !t.date.startsWith(filterMonth)) return false;
-    if (filterPayment !== "all" && paymentKeyOf(t) !== filterPayment) return false;
-    if (dateFrom && t.date < dateFrom) return false;
-    if (dateTo && t.date > dateTo) return false;
-    if (search && !t.description.toLowerCase().includes(search.toLowerCase())) return false;
-    return true;
-  }).sort((a, b) => {
-    let result: number;
-    if (sortBy === "date") result = a.date.localeCompare(b.date);
-    else if (sortBy === "amount") result = a.amount - b.amount;
-    else if (sortBy === "description") result = a.description.localeCompare(b.description, "pt-BR");
-    else {
-      const nameA = categories.find(c => c.id === a.category)?.name || "";
-      const nameB = categories.find(c => c.id === b.category)?.name || "";
-      result = nameA.localeCompare(nameB, "pt-BR");
-    }
-    return sortDir === "asc" ? result : -result;
-  });
-
-  const rows = buildListRows(filtered, splitDisplayMode);
   const totalPages = pageSize === "all" ? 1 : Math.max(1, Math.ceil(rows.length / pageSize));
-  const pagedRows = pageSize === "all" ? rows : rows.slice((page - 1) * pageSize, page * pageSize);
-  const months = getDistinctMonths(transactions).reverse();
+  const pagedRows = pageSize === "all" ? rows.slice(0, visibleCount) : rows.slice((page - 1) * pageSize, page * pageSize);
+  const hasMoreRows = pageSize === "all" && visibleCount < rows.length;
   const cardOf = (id: string | null | undefined) => (id ? cards.find(c => c.id === id) ?? null : null);
-  // Soma do que está filtrado — responde direto "quanto gastei no Pix em
-  // novembro" escolhendo os dois filtros, sem precisar ir pros gráficos.
-  const filteredExpense = filtered.filter(t => t.type === "expense").reduce((sum, t) => sum + t.amount, 0);
-  const filteredIncome = filtered.filter(t => t.type === "income").reduce((sum, t) => sum + t.amount, 0);
 
   // Card de uma transação avulsa na lista mobile — também usado pra cada
   // parte de um grupo dividido quando expandido (`indented`), então o visual
@@ -1385,18 +1447,26 @@ export function Transactions() {
           </table>
         </div>
 
+        {hasMoreRows && (
+          <div ref={loadMoreRef} className="px-4 py-3 text-center" style={{ borderTop: "1px solid var(--border)", color: "var(--muted-foreground)", fontSize: "0.8rem" }}>
+            Mostrando {pagedRows.length} de {rows.length} — role pra carregar mais
+          </div>
+        )}
+
         {/* Pagination — o seletor de "quantos por página" fica lá em cima,
             junto dos filtros; aqui só o indicador e os números de página. */}
         {totalPages > 1 && (
           <div className="flex items-center justify-between px-4 py-3" style={{ borderTop: "1px solid var(--border)" }}>
             <span style={{ color: "var(--muted-foreground)", fontSize: "0.8rem" }}>Página {page} de {totalPages}</span>
-            <div className="flex gap-1 flex-wrap">
-              {Array.from({ length: totalPages }, (_, i) => (
-                <button key={i} onClick={() => setPage(i + 1)}
-                  aria-label={`Ir para página ${i + 1}`} aria-current={page === i + 1 ? "page" : undefined}
-                  className="w-8 h-8 rounded-lg text-sm font-medium transition-colors"
-                  style={{ background: page === i + 1 ? "var(--primary)" : "var(--secondary)", color: page === i + 1 ? "#fff" : "var(--muted-foreground)" }}>
-                  {i + 1}
+            <div className="flex gap-1 flex-wrap items-center">
+              {pageWindow(page, totalPages).map((p, i) => p === "gap" ? (
+                <span key={`gap-${i}`} className="w-6 text-center" style={{ color: "var(--muted-foreground)" }}>…</span>
+              ) : (
+                <button key={p} onClick={() => setPage(p)}
+                  aria-label={`Ir para página ${p}`} aria-current={page === p ? "page" : undefined}
+                  className="min-w-8 h-8 px-1.5 rounded-lg text-sm font-medium transition-colors"
+                  style={{ background: page === p ? "var(--primary)" : "var(--secondary)", color: page === p ? "#fff" : "var(--muted-foreground)" }}>
+                  {p}
                 </button>
               ))}
             </div>

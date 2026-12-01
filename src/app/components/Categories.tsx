@@ -4,6 +4,7 @@ import { motion } from "motion/react";
 import { Plus, Edit2, Trash2, Tag } from "lucide-react";
 import { toast } from "sonner";
 import { useFinance, getCategorySpend, getShortMonthName } from "../context/FinanceContext";
+import { transactionsInMonth } from "../../lib/financeIndex";
 import type { Category } from "../context/FinanceContext";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { useOpenAddFromNav } from "../hooks/useOpenAddFromNav";
@@ -125,6 +126,7 @@ export function Categories() {
   }
 
   const visibleCategories = categories.filter((cat) => !pendingDeleteIds.has(cat.id));
+  const monthTransactions = transactionsInMonth(transactions, currentMonth);
   const maxSpend = Math.max(0, ...visibleCategories.map(cat => getSpend(cat.id)));
 
   return (
@@ -154,7 +156,7 @@ export function Categories() {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
         {visibleCategories.map((cat, i) => {
           const spend = getSpend(cat.id);
-          const txCount = transactions.filter(t => t.category === cat.id && t.date.startsWith(currentMonth)).length;
+          const txCount = monthTransactions.filter(t => t.category === cat.id).length;
           const pct = maxSpend > 0 ? (spend / maxSpend) * 100 : 0;
           return (
             <motion.div

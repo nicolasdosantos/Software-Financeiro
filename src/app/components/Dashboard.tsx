@@ -15,6 +15,7 @@ import {
   getDistinctMonths, getAccumulatedBalance, sumExpensesByCategory, getCategorySpend,
   getBudgetLimit, getBudgetCategoryIds, getFinancialInsights,
 } from "../context/FinanceContext";
+import { getTransactionIndex, transactionsByDateDesc } from "../../lib/financeIndex";
 import type { InsightKind } from "../context/FinanceContext";
 import { useUser } from "../../hooks/useUser";
 import { getPaymentMethodInfo, PAYMENT_METHODS, sumByPaymentMethod, UNSPECIFIED_PAYMENT_METHOD } from "../../lib/paymentMethods";
@@ -173,8 +174,9 @@ export function Dashboard() {
 
   const curr = getMonthTotals(transactions, currentMonth);
   const prev = getMonthTotals(transactions, prevMonth);
-  const savings = transactions.filter(t => t.type === "income").reduce((s, t) => s + t.amount, 0)
-    - transactions.filter(t => t.type === "expense").reduce((s, t) => s + t.amount, 0);
+  // Saldo de todo o histórico (receitas - despesas), somado mês a mês pelo índice.
+  const { months: historyMonths, totalsByMonth } = getTransactionIndex(transactions);
+  const savings = historyMonths.reduce((sum, m) => sum + totalsByMonth.get(m)!.income - totalsByMonth.get(m)!.expense, 0);
 
   const savingsCurrMonth = getAccumulatedBalance(transactions, currentMonth);
   const savingsPrevMonth = getAccumulatedBalance(transactions, prevMonth);
@@ -196,13 +198,7 @@ export function Dashboard() {
       : `${dataYears[0]}–${dataYears[dataYears.length - 1]}`;
 
   const monthlyData = months.map((m) => {
-    const inc = transactions
-      .filter(t => t.date?.startsWith(m) && t.type === "income")
-      .reduce((s, t) => s + t.amount, 0);
-
-    const exp = transactions
-      .filter(t => t.date?.startsWith(m) && t.type === "expense")
-      .reduce((s, t) => s + t.amount, 0);
+    const { income: inc, expense: exp } = getMonthTotals(transactions, m);
 
     return {
       name: getShortMonthName(m),
@@ -251,7 +247,7 @@ export function Dashboard() {
   const pieTotal = catSpendEntries.reduce((s, d) => s + d.value, 0);
   const activePieSlice = activePieIndex >= 0 ? pieData[activePieIndex] : null;
 
-  const recentTxs = [...transactions].sort((a, b) => b.date.localeCompare(a.date)).slice(0, layout.settings.recentCount);
+  const recentTxs = transactionsByDateDesc(transactions).slice(0, layout.settings.recentCount);
 
   // Metas mais próximas do prazo primeiro — é o que mais faz sentido "chamar
   // atenção" num resumo rápido do dashboard.

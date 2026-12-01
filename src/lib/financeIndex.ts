@@ -25,6 +25,8 @@ export interface TransactionIndex {
   expenseByCategory: Map<string, number>;
   /** Meses com transação, em ordem crescente. */
   months: string[];
+  /** Transações de cada mês, na ordem do array. */
+  byMonth: Map<string, Transaction[]>;
   /** Transações por dia ("YYYY-MM-DD"). */
   byDay: Map<string, Transaction[]>;
   /** Partes de cada compra dividida (split_group_id). */
@@ -47,6 +49,7 @@ function buildIndex(transactions: readonly Transaction[]): TransactionIndex {
   const totalsByMonth = new Map<string, { income: number; expense: number }>();
   const expenseByMonthCategory = new Map<string, Map<string, number>>();
   const expenseByCategory = new Map<string, number>();
+  const byMonth = new Map<string, Transaction[]>();
   const byDay = new Map<string, Transaction[]>();
   const bySplitGroup = new Map<string, Transaction[]>();
   const byCard = new Map<string, Transaction[]>();
@@ -60,6 +63,7 @@ function buildIndex(transactions: readonly Transaction[]): TransactionIndex {
     push(byDay, t.date.slice(0, 10), t);
 
     const month = t.date.slice(0, 7);
+    push(byMonth, month, t);
     let totals = totalsByMonth.get(month);
     if (!totals) {
       totals = { income: 0, expense: 0 };
@@ -84,6 +88,7 @@ function buildIndex(transactions: readonly Transaction[]): TransactionIndex {
     expenseByMonthCategory,
     expenseByCategory,
     months: [...totalsByMonth.keys()].sort(),
+    byMonth,
     byDay,
     bySplitGroup,
     byCard,
@@ -119,4 +124,22 @@ export function splitGroupParts(transactions: readonly Transaction[], groupId: s
 
 export function cardTransactions(transactions: readonly Transaction[], cardId: string): readonly Transaction[] {
   return getTransactionIndex(transactions).byCard.get(cardId) ?? EMPTY;
+}
+
+export function transactionsInMonth(transactions: readonly Transaction[], month: string): readonly Transaction[] {
+  return getTransactionIndex(transactions).byMonth.get(month) ?? EMPTY;
+}
+
+const sortedCache = new WeakMap<readonly Transaction[], readonly Transaction[]>();
+
+/** Mais recentes primeiro (data desc; empate mantém a ordem do array). Em
+ * cache como o índice — a tela que só quer as N últimas não reordena a
+ * lista inteira a cada render. */
+export function transactionsByDateDesc(transactions: readonly Transaction[]): readonly Transaction[] {
+  let sorted = sortedCache.get(transactions);
+  if (!sorted) {
+    sorted = [...transactions].sort((a, b) => b.date.localeCompare(a.date));
+    sortedCache.set(transactions, sorted);
+  }
+  return sorted;
 }

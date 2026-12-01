@@ -3,7 +3,9 @@ import type { Transaction } from "../app/context/FinanceContext";
 import {
   getAccumulatedBalance, getCategorySpend, getDistinctMonths, getMonthTotals, sumExpensesByCategory,
 } from "../app/context/FinanceContext";
-import { cardTransactions, getTransactionIndex, splitGroupParts, transactionsOnDay } from "./financeIndex";
+import {
+  cardTransactions, getTransactionIndex, splitGroupParts, transactionsByDateDesc, transactionsInMonth, transactionsOnDay,
+} from "./financeIndex";
 
 // Implementações ORIGINAIS (antes do índice), copiadas como referência: o
 // índice tem que dar exatamente os mesmos números.
@@ -102,6 +104,15 @@ describe("índice x implementação original (5000 transações aleatórias)", (
     expect(splitGroupParts(txs, "g3")).toEqual(txs.filter((t) => t.split_group_id === "g3"));
     expect(cardTransactions(txs, "card-1")).toEqual(txs.filter((t) => t.card_id === "card-1"));
     expect(transactionsOnDay(txs, "1999-01-01")).toEqual([]);
+  });
+
+  it("transações do mês e lista por data (mais recente primeiro)", () => {
+    expect(transactionsInMonth(txs, months[3])).toEqual(txs.filter((t) => t.date.startsWith(months[3])));
+    const sorted = transactionsByDateDesc(txs);
+    expect(sorted).toHaveLength(txs.length);
+    for (let i = 1; i < sorted.length; i++) expect(sorted[i - 1].date >= sorted[i].date).toBe(true);
+    expect(transactionsByDateDesc(txs)).toBe(sorted); // em cache
+    expect(txs[0].id).toBe("t0"); // não reordenou a lista original
   });
 });
 

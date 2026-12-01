@@ -8,6 +8,7 @@ import {
   useFinance, formatCurrency, getMonthName, getMonthTotals, getShortMonthName, toLocalDate,
   getDistinctMonths, getAccumulatedBalance, sumExpensesByCategory,
 } from "../context/FinanceContext";
+import { transactionsInMonth } from "../../lib/financeIndex";
 import { TrendingUp, TrendingDown, Lightbulb } from "lucide-react";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
@@ -114,8 +115,8 @@ export function Charts() {
   const activeCategoryId = selectedCategoryId ?? pieData[0]?.id ?? null;
   const activeCategory = pieData.find(item => item.id === activeCategoryId) ?? null;
   const activeCategoryTransactions = activeCategory
-    ? safeTransactions
-      .filter(t => t.date.startsWith(selectedMonth) && t.type === "expense" && t.category === activeCategory.id)
+    ? transactionsInMonth(safeTransactions, selectedMonth)
+      .filter(t => t.type === "expense" && t.category === activeCategory.id)
       .sort((a, b) => b.date.localeCompare(a.date))
     : [];
 
