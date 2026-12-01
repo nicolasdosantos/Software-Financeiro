@@ -1,7 +1,7 @@
 import type { Category, Transaction, TransactionType } from "../app/context/FinanceContext";
 import { getInvoicePeriod, summarizeInvoice } from "./cards";
 import type { Card, InvoicePayment } from "./cards";
-import { guessPaymentMethod, isCardInvoicePayment, isRefund, stripAccents } from "./importParsers";
+import { guessPaymentMethod, isCardInvoicePayment, isOwnTransfer, isRefund, stripAccents } from "./importParsers";
 import type { PaymentMethod } from "./paymentMethods";
 import type { ParsedTransaction } from "./importParsers";
 
@@ -271,11 +271,16 @@ export interface ImportRow extends ParsedTransaction {
   looksLikeInvoicePayment: boolean;
   /** O texto do banco diz que é estorno/devolução de compra. */
   looksLikeRefund: boolean;
+  /** Por que veio como transferência: pelo texto do banco ("entre contas",
+   * "aplicação"...) ou por ser um nome que o usuário já marcou como conta
+   * dele. null = não veio como transferência sozinha. */
+  transferSource: "text" | "name" | null;
   /** "invoicePayment" = abate a fatura do cartão; "reimbursement" = abate
    * uma despesa (Pix do amigo pagando a parte dele); "refund" = estorno de
-   * uma compra (abate, ou anula se for o valor todo). Nenhum vira
-   * transação própria. */
-  kind: "transaction" | "invoicePayment" | "reimbursement" | "refund";
+   * uma compra (abate, ou anula se for o valor todo); "transfer" =
+   * dinheiro mudando de conta do próprio usuário (não é gasto nem ganho).
+   * Nenhum vira transação própria. */
+  kind: "transaction" | "invoicePayment" | "reimbursement" | "refund" | "transfer";
   invoiceTarget: InvoicePaymentTarget | null;
   /** Despesa que esta linha abate (reembolso ou estorno). */
   reimbursementTarget: ReimbursementTarget | null;
@@ -303,6 +308,8 @@ export interface ImportContext {
   invoicePayments: InvoicePayment[];
   /** Linhas tratadas sem virar transação (tabela import_handled_refs). */
   handledRefs?: ReadonlySet<string>;
+  /** Nomes (merchantKey) que o usuário já marcou como contas dele. */
+  ownAccountNames?: readonly string[];
   today: string;
 }
 
@@ -358,6 +365,7 @@ export function buildImportRows(parsed: ParsedTransaction[], ctx: ImportContext)
       paymentMethod: p.paymentMethod !== undefined ? p.paymentMethod : guessPaymentMethod(p.description),
       looksLikeInvoicePayment,
       looksLikeRefund: p.type === "income" && isRefund(p.rawText ?? p.description),
+      transferSource: null,
       kind: invoiceTarget ? "invoicePayment" : "transaction",
       invoiceTarget,
       reimbursementTarget: null,
@@ -370,12 +378,24 @@ export function buildImportRows(parsed: ParsedTransaction[], ctx: ImportContext)
     return row;
   });
 
+  // Transferências entre contas próprias: pelo texto do banco, ou por um
+  // nome que o usuário já marcou como conta dele. Pagamento de fatura e
+  // estorno têm prioridade (texto mais específico).
+  const ownNames = new Set(ctx.ownAccountNames ?? []);
+  const withTransfers = rows.map((row): ImportRow => {
+    if (row.kind !== "transaction" || row.looksLikeInvoicePayment || row.looksLikeRefund) return row;
+    const transferSource = isOwnTransfer(row.rawText ?? row.bankDescription)
+      ? "text"
+      : ownNames.has(merchantKey(row.bankDescription)) ? "name" : null;
+    return transferSource ? { ...row, kind: "transfer", transferSource } : row;
+  });
+
   // Estornos: com as linhas prontas dá pra achar a compra original (pode
   // estar neste extrato). Sem compra encontrada, a linha fica como receita
   // e a prévia avisa — o usuário decide.
-  return rows.map((row) => {
+  return withTransfers.map((row) => {
     if (!row.looksLikeRefund) return row;
-    const target = refundOptions(row, rows, ctx.transactions).find((o) => o.sameMerchant)?.target ?? null;
+    const target = refundOptions(row, withTransfers, ctx.transactions).find((o) => o.sameMerchant)?.target ?? null;
     return target ? { ...row, kind: "refund" as const, reimbursementTarget: target } : row;
   });
 }
@@ -478,10 +498,19 @@ export interface ImportPlan {
   /** Impressões digitais de linhas que não viram transação nenhuma (compra
    * + estorno total) — vão pra import_handled_refs, pra não voltarem. */
   handledRefs: string[];
+  /** Transferências entre contas próprias: linhas marcadas como tratadas
+   * (motivo "transfer"). */
+  transferRowIds: string[];
+  transferRefs: string[];
+  /** Nomes marcados como transferência que ainda não eram conhecidos — a
+   * importação passa a reconhecê-los sozinha nos próximos extratos. */
+  newOwnAccountNames: string[];
 }
 
 export interface PlanOptions {
   categories: Category[];
+  /** Nomes (merchantKey) já conhecidos como contas do usuário. */
+  ownAccountNames?: readonly string[];
   transactions: Transaction[];
   /** Cartão das compras no crédito (extrato de fatura); null = nenhum. */
   creditCard: Card | null;
@@ -599,6 +628,21 @@ export function planImport(rows: ImportRow[], opts: PlanOptions): ImportPlan | {
       return { rowId: r.id, transaction };
     });
 
-  return { inserts, updates, deletes, reimbursementRowIds, handledRefs };
+  // Transferências: nada é gravado como transação. Aprende o nome quando a
+  // linha não foi reconhecida pelo texto do banco ("Pix pra NICOLAS ..."),
+  // pra reconhecer sozinha da próxima vez.
+  const transfers = included.filter((r) => r.kind === "transfer");
+  const known = new Set(opts.ownAccountNames ?? []);
+  const newOwnAccountNames = [...new Set(transfers
+    .filter((r) => !isOwnTransfer(r.rawText ?? r.bankDescription))
+    .map((r) => merchantKey(r.bankDescription))
+    .filter((key) => key !== "" && !known.has(key)))];
+
+  return {
+    inserts, updates, deletes, reimbursementRowIds, handledRefs,
+    transferRowIds: transfers.map((r) => r.id),
+    transferRefs: transfers.map((r) => r.fingerprint),
+    newOwnAccountNames,
+  };
 }
 
