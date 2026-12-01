@@ -114,7 +114,7 @@ export function QuickAdd() {
 
   const page = (children: React.ReactNode) => (
     <div style={{ minHeight: "100vh", background: "var(--background)", display: "flex", justifyContent: "center" }}>
-      <div style={{ width: "100%", maxWidth: 480, padding: "16px 16px 24px" }}>{children}</div>
+      <div style={{ width: "100%", maxWidth: 480, minWidth: 0, padding: "16px 16px 24px", boxSizing: "border-box" }}>{children}</div>
     </div>
   );
 
@@ -145,10 +145,14 @@ export function QuickAdd() {
   }
 
   return page(
-    <form onSubmit={handleSubmit} style={{ display: "grid", gap: 20 }}>
+    // minmax(0, 1fr) em todo grid de uma coluna: sem isso a coluna cresce até
+    // a largura "natural" do conteúdo mais largo (o campo de valor, com fonte
+    // grande, tem ~20 caracteres de largura intrínseca) e a página passava da
+    // tela do celular — no S24 ela abria parecendo com zoom.
+    <form onSubmit={handleSubmit} style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 20 }}>
       {/* Despesa / Receita + saída pro app */}
-      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-        <div style={{ flex: 1, display: "flex", borderRadius: 12, overflow: "hidden", border: "1px solid var(--border)" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+        <div style={{ flex: 1, minWidth: 0, display: "flex", borderRadius: 12, overflow: "hidden", border: "1px solid var(--border)" }}>
           {(["expense", "income"] as const).map((t) => (
             <button key={t} type="button" onClick={() => switchType(t)} aria-pressed={type === t}
               style={{
@@ -167,24 +171,24 @@ export function QuickAdd() {
       </div>
 
       {/* Valor */}
-      <label style={{ display: "grid", gap: 6 }}>
+      <label style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 6 }}>
         <span style={labelStyle}>Valor</span>
         <div style={{ display: "flex", alignItems: "baseline", gap: 8, borderBottom: `2px solid ${accent}`, paddingBottom: 6 }}>
           <span style={{ color: accent, fontSize: "1.5rem", fontWeight: 700 }}>R$</span>
-          <input ref={amountRef} autoFocus inputMode="decimal" enterKeyHint="done" placeholder="0,00" value={amountText}
+          <input ref={amountRef} autoFocus inputMode="decimal" enterKeyHint="done" placeholder="0,00" value={amountText} size={1}
             onChange={(e) => setAmountText(e.target.value.replace(/[^\d.,]/g, ""))}
             aria-label="Valor em reais"
             style={{
-              flex: 1, minWidth: 0, background: "transparent", border: "none", outline: "none",
+              flex: 1, minWidth: 0, width: "100%", background: "transparent", border: "none", outline: "none",
               color: "var(--foreground)", fontSize: "2.25rem", fontWeight: 700, fontFamily: "var(--font-mono)",
             }} />
         </div>
       </label>
 
       {/* Categoria */}
-      <div style={{ display: "grid", gap: 8 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8 }}>
         <span style={labelStyle}>Categoria</span>
-        <div role="radiogroup" aria-label="Categoria" style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8 }}>
+        <div role="radiogroup" aria-label="Categoria" style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 8 }}>
           {visibleCategories.map((c) => {
             const selected = c.id === effectiveCategoryId;
             return (
@@ -196,7 +200,7 @@ export function QuickAdd() {
                   boxShadow: selected ? `0 0 0 1px ${c.color}` : "none",
                 }}>
                 <span aria-hidden="true" style={{ fontSize: "1.25rem" }}>{c.icon}</span>
-                <span style={{ fontSize: "0.7rem", color: "var(--foreground)", lineHeight: 1.15, textAlign: "center", wordBreak: "break-word" }}>{c.name}</span>
+                <span style={{ fontSize: "0.66rem", color: "var(--foreground)", lineHeight: 1.15, textAlign: "center", hyphens: "auto", overflowWrap: "anywhere", maxWidth: "100%" }}>{c.name}</span>
               </button>
             );
           })}
@@ -210,7 +214,7 @@ export function QuickAdd() {
       </div>
 
       {/* Forma de pagamento (+ cartão) */}
-      <div style={{ display: "grid", gap: 8 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8 }}>
         <span id="qa-payment-label" style={labelStyle}>Forma de pagamento</span>
         <PaymentMethodPicker value={paymentMethod} onChange={setPaymentMethod} labelledBy="qa-payment-label" />
         {paymentMethod === "credit" && cards.length > 1 && (
@@ -235,14 +239,14 @@ export function QuickAdd() {
       </div>
 
       {/* Descrição + data */}
-      <label style={{ display: "grid", gap: 6 }}>
+      <label style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 6 }}>
         <span style={labelStyle}>Descrição <span style={{ fontWeight: 400 }}>(opcional)</span></span>
         <input value={description} onChange={(e) => setDescription(e.target.value)} enterKeyHint="done"
           placeholder={isIncome ? "Ex: salário, Pix do pai" : "Ex: almoço, gasolina"}
-          style={{ padding: "12px 14px", borderRadius: 12, border: "1px solid var(--border)", background: "var(--card)", color: "var(--foreground)", fontSize: "0.95rem", outline: "none" }} />
+          style={{ width: "100%", minWidth: 0, boxSizing: "border-box", padding: "12px 14px", borderRadius: 12, border: "1px solid var(--border)", background: "var(--card)", color: "var(--foreground)", fontSize: "1rem", outline: "none" }} />
       </label>
 
-      <div style={{ display: "grid", gap: 8 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 8 }}>
         <span style={labelStyle}>Data</span>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           {[{ label: "Hoje", days: 0 }, { label: "Ontem", days: 1 }].map(({ label, days }) => {
@@ -261,7 +265,7 @@ export function QuickAdd() {
             );
           })}
           <input type="date" value={date} onChange={(e) => e.target.value && setDate(e.target.value)} aria-label="Outra data"
-            style={{ flex: 1, minWidth: 0, padding: "7px 10px", borderRadius: 12, border: "1px solid var(--border)", background: "var(--card)", color: "var(--foreground)", fontSize: "0.85rem" }} />
+            style={{ flex: 1, minWidth: 0, width: "100%", boxSizing: "border-box", padding: "7px 10px", borderRadius: 12, border: "1px solid var(--border)", background: "var(--card)", color: "var(--foreground)", fontSize: "1rem" }} />
         </div>
       </div>
 
