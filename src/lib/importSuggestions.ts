@@ -28,36 +28,57 @@ function historyKey(type: TransactionType, description: string): string {
   return `${type}|${merchantKey(description)}`;
 }
 
+/** O que a importação lembra de um estabelecimento. */
+export interface MemoryEntry {
+  categoryId: string;
+  /** Nome que o usuário deu (ex: "Salgado almoço" pra "Manoel Marcos
+   * Rodrig"); null quando é o próprio nome do banco. */
+  description: string | null;
+}
+
 /**
  * Aprende com o que o usuário já lançou: para cada estabelecimento (por
- * tipo), a categoria usada mais vezes — empate fica com a mais recente.
- * É o que faz a importação do mês seguinte já vir categorizada sozinha:
- * corrigiu "Uni Acai" pra Alimentação uma vez, nas próximas já vem certo.
+ * tipo), a categoria usada mais vezes — empate fica com a mais recente — e o
+ * nome mais recente que ele deu. A chave é o nome como veio do banco
+ * (bank_description) quando a transação foi importada, senão a descrição.
+ * É o que faz o mês seguinte vir pronto: "Manoel Marcos Rodrig" renomeado
+ * pra "Salgado almoço" em Alimentação uma vez, nas próximas já vem assim.
  * Partes de compra dividida ficam de fora (a categoria de uma parte não
  * representa a compra inteira).
  */
-export function buildCategoryHistory(transactions: Transaction[]): Map<string, string> {
-  const counts = new Map<string, Map<string, { count: number; lastDate: string }>>();
+export function buildImportMemory(transactions: Transaction[]): Map<string, MemoryEntry> {
+  const stats = new Map<string, { categories: Map<string, { count: number; lastDate: string }>; lastName: string; lastNameDate: string }>();
   for (const t of transactions) {
     if (t.split_group_id) continue;
-    const key = historyKey(t.type, t.description);
-    if (!merchantKey(t.description)) continue;
-    const byCategory = counts.get(key) ?? new Map();
-    const entry = byCategory.get(t.category) ?? { count: 0, lastDate: "" };
-    entry.count += 1;
-    if (t.date > entry.lastDate) entry.lastDate = t.date;
-    byCategory.set(t.category, entry);
-    counts.set(key, byCategory);
+    const source = t.bank_description || t.description;
+    if (!merchantKey(source)) continue;
+    const key = historyKey(t.type, source);
+    const entry = stats.get(key) ?? { categories: new Map(), lastName: t.description, lastNameDate: "" };
+    const byCategory = entry.categories.get(t.category) ?? { count: 0, lastDate: "" };
+    byCategory.count += 1;
+    if (t.date > byCategory.lastDate) byCategory.lastDate = t.date;
+    entry.categories.set(t.category, byCategory);
+    if (t.date >= entry.lastNameDate) {
+      entry.lastName = t.description;
+      entry.lastNameDate = t.date;
+    }
+    stats.set(key, entry);
   }
 
-  const history = new Map<string, string>();
-  for (const [key, byCategory] of counts) {
-    const [best] = [...byCategory.entries()].sort(
+  const memory = new Map<string, MemoryEntry>();
+  for (const [key, { categories, lastName }] of stats) {
+    const [best] = [...categories.entries()].sort(
       ([, a], [, b]) => b.count - a.count || b.lastDate.localeCompare(a.lastDate),
     );
-    history.set(key, best[0]);
+    const renamed = merchantKey(lastName) !== key.slice(key.indexOf("|") + 1);
+    memory.set(key, { categoryId: best[0], description: renamed ? lastName : null });
   }
-  return history;
+  return memory;
+}
+
+/** Nome lembrado pra esse estabelecimento, se o usuário já tiver renomeado. */
+export function rememberedName(parsed: ParsedTransaction, memory: Map<string, MemoryEntry>): string | null {
+  return memory.get(historyKey(parsed.type, parsed.description))?.description ?? null;
 }
 
 // Palavras-chave -> NOME da categoria padrão (não o id: o usuário pode ter
@@ -97,10 +118,10 @@ function normalizeName(name: string): string {
 export function suggestCategory(
   parsed: ParsedTransaction,
   categories: Category[],
-  history: Map<string, string>,
+  memory: Map<string, MemoryEntry>,
 ): CategorySuggestion {
   const categoryIds = new Set(categories.map((c) => c.id));
-  const learned = history.get(historyKey(parsed.type, parsed.description));
+  const learned = memory.get(historyKey(parsed.type, parsed.description))?.categoryId;
   if (learned && categoryIds.has(learned)) return { categoryId: learned, source: "history" };
 
   const byName = new Map(categories.map((c) => [normalizeName(c.name), c.id]));
@@ -115,21 +136,46 @@ export function suggestCategory(
 }
 
 /**
- * Marca quais linhas do extrato já parecem estar lançadas: mesmo tipo,
- * mesmo valor (ao centavo) e mesma data — a da compra ou a do lançamento no
- * banco, já que quem lança à mão pode ter usado qualquer uma das duas.
- * Cada transação existente "casa" com no máximo UMA linha: dois cafés de
- * R$ 5 no mesmo dia, com um só lançado, deixam o segundo livre pra importar.
+ * Impressão digital de cada linha do extrato: data|tipo|centavos|
+ * estabelecimento (do texto original do banco), com "#2", "#3"... quando a
+ * mesma linha se repete no arquivo (dois cafés iguais no mesmo dia). Fica
+ * gravada em import_refs da transação importada — é o jeito exato de saber
+ * que a linha já entrou, mesmo depois de o usuário renomear, recategorizar ou
+ * o valor mudar por um reembolso abatido.
  */
-export function findDuplicates(parsed: ParsedTransaction[], existing: Transaction[]): boolean[] {
+export function importFingerprints(parsed: ParsedTransaction[]): string[] {
+  const seen = new Map<string, number>();
+  return parsed.map((p) => {
+    const base = `${p.date}|${p.type}|${Math.round(p.amount * 100)}|${merchantKey(p.rawText ?? p.description)}`;
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    return count === 1 ? base : `${base}#${count}`;
+  });
+}
+
+/**
+ * Quais linhas do extrato já estão lançadas:
+ * 1. pela impressão digital (import_refs) — exato, vale pra tudo o que já
+ *    foi importado antes;
+ * 2. senão, pela regra de quem lançou à mão: mesmo tipo, mesmo valor (ao
+ *    centavo) e mesma data — a da compra ou a do lançamento no banco. Só
+ *    transações SEM import_refs entram aqui (as importadas já se sabe
+ *    exatamente quais linhas representam), e cada uma casa com no máximo uma
+ *    linha: dois cafés de R$ 5 no mesmo dia, com um só lançado, deixam o
+ *    segundo livre.
+ */
+export function findDuplicates(parsed: ParsedTransaction[], existing: Transaction[], fingerprints = importFingerprints(parsed)): boolean[] {
+  const knownRefs = new Set(existing.flatMap((t) => t.import_refs ?? []));
   const pool = new Map<string, number>();
   const keyOf = (type: TransactionType, date: string, amount: number) => `${type}|${date}|${Math.round(amount * 100)}`;
   for (const t of existing) {
+    if (t.import_refs?.length) continue;
     const key = keyOf(t.type, t.date, t.amount);
     pool.set(key, (pool.get(key) ?? 0) + 1);
   }
 
-  return parsed.map((p) => {
+  return parsed.map((p, i) => {
+    if (knownRefs.has(fingerprints[i])) return true;
     for (const date of [p.date, p.postedDate]) {
       if (!date) continue;
       const key = keyOf(p.type, date, p.amount);
@@ -202,15 +248,27 @@ export function isDuplicatePayment(amount: number, paidAt: string, cardId: strin
 
 /** Uma linha da prévia de importação, já com todas as sugestões aplicadas. */
 export interface ImportRow extends ParsedTransaction {
+  /** Estável durante a prévia (é o índice original) — reembolsos apontam
+   * pra linhas por ele, e linhas saem da lista depois de gravadas. */
+  id: string;
+  fingerprint: string;
+  /** Nome como veio do banco (já limpo). `description` é o que vai ser
+   * gravado — pode ser o lembrado ou o que o usuário digitou. */
+  bankDescription: string;
+  /** "history" = nome lembrado de um mês anterior; "user" = editado agora. */
+  nameSource: "bank" | "history" | "user";
   categoryId: string;
   /** De onde veio a categoria; null depois que o usuário escolheu à mão. */
   categorySource: SuggestionSource | null;
   paymentMethod: PaymentMethod | null;
   /** O texto do banco diz que é pagamento de fatura de cartão. */
   looksLikeInvoicePayment: boolean;
-  /** "invoicePayment" = vira pagamento de fatura do cartão, não despesa. */
-  kind: "transaction" | "invoicePayment";
+  /** "invoicePayment" = abate a fatura do cartão; "reimbursement" = abate
+   * uma despesa (Pix do amigo pagando a parte dele). Nenhum dos dois vira
+   * transação própria. */
+  kind: "transaction" | "invoicePayment" | "reimbursement";
   invoiceTarget: InvoicePaymentTarget | null;
+  reimbursementTarget: ReimbursementTarget | null;
   /** Bate com uma transação já gravada (ver findDuplicates). */
   duplicateTransaction: boolean;
   /** Data depois de hoje: lançamento agendado/futuro que o banco listou. */
@@ -218,12 +276,17 @@ export interface ImportRow extends ParsedTransaction {
   include: boolean;
 }
 
+/** Despesa que um reembolso abate: outra linha deste extrato ou uma
+ * transação já gravada (ex: compra do mês passado). */
+export type ReimbursementTarget = { kind: "row"; rowId: string } | { kind: "transaction"; transactionId: string };
+
 export interface ImportContext {
   categories: Category[];
-  /** Tudo o que o usuário tem carregado — base do histórico de categorias. */
-  history: Map<string, string>;
-  /** Transações já gravadas no período do extrato (direto do banco). */
-  existingInRange: Transaction[];
+  /** O que se aprendeu com as transações do usuário (buildImportMemory). */
+  memory: Map<string, MemoryEntry>;
+  /** Transações já gravadas no período do extrato ou com alguma das
+   * impressões digitais dele (direto do banco). */
+  existing: Transaction[];
   /** Transações carregadas, usadas pra calcular faturas em aberto. */
   transactions: Transaction[];
   cards: Card[];
@@ -235,7 +298,7 @@ export interface ImportContext {
  * for pagamento de fatura, como pagamento já registrado. */
 export function isRowDuplicate(row: ImportRow, payments: InvoicePayment[]): boolean {
   if (row.kind === "invoicePayment") {
-    return row.invoiceTarget !== null && isDuplicatePayment(row.amount, row.date, row.invoiceTarget.cardId, payments);
+    return row.duplicateTransaction || (row.invoiceTarget !== null && isDuplicatePayment(row.amount, row.date, row.invoiceTarget.cardId, payments));
   }
   return row.duplicateTransaction;
 }
@@ -247,17 +310,20 @@ function tracksCreditPurchases(transactions: Transaction[], today: string): bool
 }
 
 /**
- * Monta a prévia: categoria sugerida, forma de pagamento, duplicatas,
- * lançamentos futuros e pagamentos de fatura. Regras de "vem marcado ou
- * não" (o usuário pode mudar qualquer uma na prévia):
+ * Monta a prévia: nome e categoria lembrados (ou sugeridos), forma de
+ * pagamento, duplicatas, lançamentos futuros e pagamentos de fatura. Regras
+ * de "vem marcado ou não" (o usuário pode mudar qualquer uma na prévia):
  * - duplicata ou data futura: desmarcada;
  * - pagamento de fatura com cartão cadastrado: vira pagamento da fatura
  *   (abate a fatura, não entra como gasto);
  * - pagamento de fatura sem cartão: vira despesa comum — a não ser que o
  *   usuário já lance compras no crédito, aí vem desmarcada (seria dobrado).
+ * Reembolso nunca é automático: só o usuário sabe que o Pix do amigo é a
+ * parte dele de uma compra.
  */
 export function buildImportRows(parsed: ParsedTransaction[], ctx: ImportContext): ImportRow[] {
-  const duplicates = findDuplicates(parsed, ctx.existingInRange);
+  const fingerprints = importFingerprints(parsed);
+  const duplicates = findDuplicates(parsed, ctx.existing, fingerprints);
   const creditTracked = tracksCreditPurchases(ctx.transactions, ctx.today);
 
   return parsed.map((p, i) => {
@@ -265,16 +331,23 @@ export function buildImportRows(parsed: ParsedTransaction[], ctx: ImportContext)
     const invoiceTarget = looksLikeInvoicePayment
       ? suggestInvoiceTarget(p.amount, p.date, ctx.cards, ctx.transactions, ctx.invoicePayments)
       : null;
-    const { categoryId, source } = suggestCategory(p, ctx.categories, ctx.history);
+    const { categoryId, source } = suggestCategory(p, ctx.categories, ctx.memory);
+    const remembered = rememberedName(p, ctx.memory);
 
     const row: ImportRow = {
       ...p,
+      id: String(i),
+      fingerprint: fingerprints[i],
+      bankDescription: p.description,
+      description: remembered ?? p.description,
+      nameSource: remembered ? "history" : "bank",
       categoryId,
       categorySource: source,
       paymentMethod: p.paymentMethod !== undefined ? p.paymentMethod : guessPaymentMethod(p.description),
       looksLikeInvoicePayment,
       kind: invoiceTarget ? "invoicePayment" : "transaction",
       invoiceTarget,
+      reimbursementTarget: null,
       duplicateTransaction: duplicates[i],
       isFuture: p.date > ctx.today,
       include: true,
@@ -288,23 +361,153 @@ export function buildImportRows(parsed: ParsedTransaction[], ctx: ImportContext)
 /**
  * Re-checagem na hora de gravar, contra o banco de novo: se uma linha
  * marcada estava livre na prévia mas agora já existe (importada em outra
- * aba, lançada em outro aparelho enquanto o usuário revisava), devolve o
- * índice dela. Linha que o usuário marcou sabendo que era duplicata não
- * conta: essa decisão já foi dele.
+ * aba, lançada em outro aparelho enquanto o usuário revisava), devolve o id
+ * dela. Linha que o usuário marcou sabendo que era duplicata não conta:
+ * essa decisão já foi dele.
  */
 export function findNewDuplicates(
   rows: ImportRow[],
   freshExisting: Transaction[],
   previewPayments: InvoicePayment[],
   freshPayments: InvoicePayment[],
-): number[] {
-  const freshTransactionDuplicates = findDuplicates(rows, freshExisting);
+): string[] {
+  const freshTransactionDuplicates = findDuplicates(rows, freshExisting, rows.map((r) => r.fingerprint));
   return rows.flatMap((row, i) => {
     if (!row.include) return [];
     const wasDuplicate = isRowDuplicate(row, previewPayments);
-    const isDuplicateNow = row.kind === "invoicePayment"
-      ? isRowDuplicate(row, freshPayments)
-      : freshTransactionDuplicates[i];
-    return isDuplicateNow && !wasDuplicate ? [i] : [];
+    const isDuplicateNow = freshTransactionDuplicates[i] || (row.kind === "invoicePayment" && isRowDuplicate(row, freshPayments));
+    return isDuplicateNow && !wasDuplicate ? [row.id] : [];
   });
 }
+
+/** Uma despesa que pode receber um reembolso, pra lista de escolha. */
+export interface ReimbursementOption {
+  target: ReimbursementTarget;
+  description: string;
+  date: string;
+  amount: number;
+}
+
+const REIMBURSEMENT_WINDOW_DAYS = 60;
+
+/**
+ * Despesas que um reembolso recebido em `row.date` pode estar pagando: as
+ * deste extrato e as já gravadas, de até 60 dias antes (o amigo pode pagar
+ * a parte dele semanas depois) até a data do reembolso, com valor maior que
+ * o reembolso. Da mais próxima pra mais distante. Partes de compra
+ * dividida ficam de fora (o valor de uma parte não é a compra).
+ */
+export function reimbursementOptions(row: ImportRow, rows: ImportRow[], transactions: Transaction[]): ReimbursementOption[] {
+  const inWindow = (date: string) => date <= row.date && daysBetween(date, row.date) <= REIMBURSEMENT_WINDOW_DAYS;
+  const fromRows: ReimbursementOption[] = rows
+    .filter((r) => r.id !== row.id && r.kind === "transaction" && r.type === "expense" && r.amount > row.amount && inWindow(r.date))
+    .map((r) => ({ target: { kind: "row", rowId: r.id }, description: r.description, date: r.date, amount: r.amount }));
+  const fromSaved: ReimbursementOption[] = transactions
+    .filter((t) => t.type === "expense" && !t.split_group_id && t.amount > row.amount && inWindow(t.date))
+    .map((t) => ({ target: { kind: "transaction", transactionId: t.id }, description: t.description, date: t.date, amount: t.amount }));
+  return [...fromRows, ...fromSaved].sort((a, b) => b.date.localeCompare(a.date));
+}
+
+export function reimbursementTargetKey(target: ReimbursementTarget): string {
+  return target.kind === "row" ? `row:${target.rowId}` : `tx:${target.transactionId}`;
+}
+
+/** Resultado de juntar a prévia no que vai de fato pro banco. */
+export interface ImportPlan {
+  inserts: { rowId: string; transaction: Omit<Transaction, "id"> }[];
+  /** Transações já gravadas que recebem reembolso (valor abatido). */
+  updates: { transaction: Transaction; rowIds: string[] }[];
+  /** Linhas de reembolso cobertas por um insert (gravadas junto com ele). */
+  reimbursementRowIds: string[];
+}
+
+export interface PlanOptions {
+  categories: Category[];
+  transactions: Transaction[];
+  /** Cartão das compras no crédito (extrato de fatura); null = nenhum. */
+  creditCard: Card | null;
+  invoiceMonthFor: (date: string, card: Card) => string;
+}
+
+function formatBRL(value: number): string {
+  return value.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+}
+
+function reimbursementNote(rows: ImportRow[]): string {
+  return rows.map((r) => `Reembolso de ${formatBRL(r.amount)} (${r.description})`).join("; ");
+}
+
+/**
+ * Transforma as linhas marcadas da prévia em escritas no banco, validando
+ * tudo antes (nada é gravado se der erro): retorna a mensagem do problema ou
+ * o plano. Reembolsos abatem o valor da despesa e entram nas import_refs
+ * dela — não viram receita.
+ */
+export function planImport(rows: ImportRow[], opts: PlanOptions): ImportPlan | { error: string } {
+  const included = rows.filter((r) => r.include);
+  const categoryIds = new Set(opts.categories.map((c) => c.id));
+
+  for (const r of included) {
+    if (r.kind === "transaction" && !categoryIds.has(r.categoryId)) return { error: `"${r.description}" está sem categoria válida.` };
+    if (!r.description.trim()) return { error: "Há linhas com o nome em branco." };
+  }
+
+  const reimbursementsByTarget = new Map<string, ImportRow[]>();
+  for (const r of included.filter((row) => row.kind === "reimbursement")) {
+    if (!r.reimbursementTarget) return { error: `Escolha de qual despesa é o reembolso "${r.description}".` };
+    const key = reimbursementTargetKey(r.reimbursementTarget);
+    reimbursementsByTarget.set(key, [...(reimbursementsByTarget.get(key) ?? []), r]);
+  }
+
+  const updates: ImportPlan["updates"] = [];
+  const reimbursementRowIds: string[] = [];
+  for (const reimbursements of reimbursementsByTarget.values()) {
+    const total = reimbursements.reduce((sum, r) => sum + r.amount, 0);
+    const target = reimbursements[0].reimbursementTarget!;
+    if (target.kind === "row") {
+      const expense = rows.find((r) => r.id === target.rowId);
+      if (!expense || !expense.include || expense.kind !== "transaction" || expense.type !== "expense") {
+        return { error: `A despesa do reembolso "${reimbursements[0].description}" precisa estar marcada pra importar.` };
+      }
+      if (total >= expense.amount - 0.005) return { error: `Os reembolsos de "${expense.description}" somam o valor todo ou mais — confira.` };
+      reimbursementRowIds.push(...reimbursements.map((r) => r.id));
+    } else {
+      const saved = opts.transactions.find((t) => t.id === target.transactionId);
+      if (!saved) return { error: `A despesa do reembolso "${reimbursements[0].description}" não existe mais.` };
+      if (total >= saved.amount - 0.005) return { error: `Os reembolsos de "${saved.description}" somam o valor todo ou mais — confira.` };
+      updates.push({
+        transaction: {
+          ...saved,
+          amount: Math.round((saved.amount - total) * 100) / 100,
+          notes: [saved.notes, reimbursementNote(reimbursements)].filter(Boolean).join("\n"),
+          import_refs: [...(saved.import_refs ?? []), ...reimbursements.map((r) => r.fingerprint)],
+        },
+        rowIds: reimbursements.map((r) => r.id),
+      });
+    }
+  }
+
+  const inserts = included
+    .filter((r) => r.kind === "transaction")
+    .map((r) => {
+      const reimbursements = reimbursementsByTarget.get(reimbursementTargetKey({ kind: "row", rowId: r.id })) ?? [];
+      const reimbursed = reimbursements.reduce((sum, x) => sum + x.amount, 0);
+      const card = r.paymentMethod === "credit" && r.type === "expense" ? opts.creditCard : null;
+      const transaction: Omit<Transaction, "id"> = {
+        type: r.type,
+        amount: Math.round((r.amount - reimbursed) * 100) / 100,
+        description: r.description.trim(),
+        category: r.categoryId,
+        date: r.date,
+        bank_description: r.bankDescription,
+        import_refs: [r.fingerprint, ...reimbursements.map((x) => x.fingerprint)],
+        ...(reimbursements.length > 0 ? { notes: reimbursementNote(reimbursements) } : {}),
+        ...(r.paymentMethod ? { payment_method: r.paymentMethod } : {}),
+        ...(card ? { card_id: card.id, invoice_month: opts.invoiceMonthFor(r.date, card) } : {}),
+      };
+      return { rowId: r.id, transaction };
+    });
+
+  return { inserts, updates, reimbursementRowIds };
+}
+

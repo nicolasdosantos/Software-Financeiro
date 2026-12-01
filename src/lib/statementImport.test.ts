@@ -5,9 +5,11 @@ import type { Card, InvoicePayment } from "./cards";
 import { isCardInvoicePayment, parseFlexibleDate } from "./importParsers";
 import type { ParsedTransaction } from "./importParsers";
 import {
-  buildCategoryHistory, buildImportRows, findDuplicates, findNewDuplicates, isDuplicatePayment, isRowDuplicate,
-  merchantKey, suggestCategory, suggestInvoiceTarget,
+  buildImportMemory, buildImportRows, findDuplicates, findNewDuplicates, importFingerprints, isDuplicatePayment,
+  isRowDuplicate, merchantKey, planImport, reimbursementOptions, reimbursementTargetKey, rememberedName,
+  suggestCategory, suggestInvoiceTarget,
 } from "./importSuggestions";
+import type { ImportRow } from "./importSuggestions";
 import { cleanMerchantName, detectStatementProfile, reconciliationGap } from "./statementProfiles";
 import { readXlsxRows } from "./xlsxReader";
 
@@ -144,7 +146,7 @@ describe("suggestCategory", () => {
   const expense = (description: string): ParsedTransaction => ({ date: "2026-01-01", description, amount: 10, type: "expense" });
 
   it("prefere o histórico do usuário", () => {
-    const history = buildCategoryHistory([
+    const history = buildImportMemory([
       tx({ description: "UBER DO BRASIL", category: categoryId("Lazer") }),
       tx({ description: "Uber do Brasil", category: categoryId("Lazer") }),
       tx({ description: "Uber do Brasil", category: categoryId("Compras") }),
@@ -175,12 +177,12 @@ describe("suggestCategory", () => {
   });
 
   it("ignora histórico apontando pra categoria apagada", () => {
-    const history = buildCategoryHistory([tx({ description: "Fulano", category: "cat-apagada" })]);
+    const history = buildImportMemory([tx({ description: "Fulano", category: "cat-apagada" })]);
     expect(suggestCategory(expense("Fulano"), CATEGORIES, history).source).toBe("fallback");
   });
 
   it("não aprende com partes de compra dividida", () => {
-    const history = buildCategoryHistory([tx({ description: "Fulano", category: categoryId("Lazer"), split_group_id: "g" })]);
+    const history = buildImportMemory([tx({ description: "Fulano", category: categoryId("Lazer"), split_group_id: "g" })]);
     expect(history.size).toBe(0);
   });
 
@@ -213,7 +215,7 @@ describe("pagamento de fatura de cartão", () => {
     date, amount, type: "expense", description: "Pagto Cartao Credito", rawText: "Pagto Cartão Crédito 10/01 NUBANK",
   });
   const baseCtx = {
-    categories: CATEGORIES, history: new Map<string, string>(), existingInRange: [], transactions: [] as Transaction[],
+    categories: CATEGORIES, memory: new Map(), existing: [], transactions: [] as Transaction[],
     cards: [card], invoicePayments: [] as InvoicePayment[], today: "2026-01-20",
   };
 
@@ -261,7 +263,7 @@ describe("pagamento de fatura de cartão", () => {
 
 describe("buildImportRows / findNewDuplicates", () => {
   const ctx = {
-    categories: CATEGORIES, history: new Map<string, string>(), existingInRange: [] as Transaction[], transactions: [] as Transaction[],
+    categories: CATEGORIES, memory: new Map(), existing: [] as Transaction[], transactions: [] as Transaction[],
     cards: [] as Card[], invoicePayments: [] as InvoicePayment[], today: "2026-01-20",
   };
   const row = (date: string, amount: number): ParsedTransaction => ({ date, amount, type: "expense", description: "Uber" });
@@ -278,16 +280,135 @@ describe("buildImportRows / findNewDuplicates", () => {
 
   it("acusa só o que virou duplicata depois da prévia", () => {
     const rows = buildImportRows([row("2026-01-02", 10), row("2026-01-03", 20), row("2026-01-04", 30)], {
-      ...ctx, existingInRange: [tx({ date: "2026-01-04", amount: 30 })],
+      ...ctx, existing: [tx({ date: "2026-01-04", amount: 30 })],
     });
     rows[2].include = true; // usuário marcou mesmo sendo duplicata
     const fresh = [tx({ date: "2026-01-04", amount: 30 }), tx({ date: "2026-01-03", amount: 20 })];
-    expect(findNewDuplicates(rows, fresh, [], [])).toEqual([1]);
+    expect(findNewDuplicates(rows, fresh, [], [])).toEqual(["1"]);
   });
 
   it("ignora linhas desmarcadas", () => {
     const rows = buildImportRows([row("2026-01-02", 10)], ctx);
     rows[0].include = false;
     expect(findNewDuplicates(rows, [tx({ date: "2026-01-02", amount: 10 })], [], [])).toEqual([]);
+  });
+});
+
+describe("memória da importação (nome e categoria)", () => {
+  const bankRow = (description: string, date = "2026-12-03"): ParsedTransaction => ({ date, description, amount: 22, type: "expense" });
+
+  it("lembra o nome que o usuário deu pelo nome do banco", () => {
+    const memory = buildImportMemory([
+      tx({ description: "Salgado almoço", bank_description: "Manoel Marcos Rodrig", category: categoryId("Alimentação"), date: "2026-11-03" }),
+    ]);
+    expect(rememberedName(bankRow("Manoel Marcos Rodrig"), memory)).toBe("Salgado almoço");
+    expect(suggestCategory(bankRow("Manoel Marcos Rodrig"), CATEGORIES, memory)).toEqual({ categoryId: categoryId("Alimentação"), source: "history" });
+  });
+
+  it("usa o nome mais recente quando o usuário mudou de ideia", () => {
+    const memory = buildImportMemory([
+      tx({ description: "Lanche", bank_description: "Manoel Marcos Rodrig", date: "2026-10-01" }),
+      tx({ description: "Salgado almoço", bank_description: "Manoel Marcos Rodrig", date: "2026-11-01" }),
+    ]);
+    expect(rememberedName(bankRow("Manoel Marcos Rodrig"), memory)).toBe("Salgado almoço");
+  });
+
+  it("não inventa nome quando o usuário manteve o do banco", () => {
+    const memory = buildImportMemory([tx({ description: "Uni Acai Odorindo", bank_description: "Uni Acai Odorindo" })]);
+    expect(rememberedName(bankRow("Uni Acai Odorindo"), memory)).toBeNull();
+  });
+
+  it("a prévia já vem com o nome lembrado e guarda o do banco", () => {
+    const memory = buildImportMemory([tx({ description: "Salgado almoço", bank_description: "Manoel Marcos Rodrig", category: categoryId("Alimentação") })]);
+    const [row] = buildImportRows([bankRow("Manoel Marcos Rodrig")], {
+      categories: CATEGORIES, memory, existing: [], transactions: [], cards: [], invoicePayments: [], today: "2026-12-31",
+    });
+    expect(row).toMatchObject({ description: "Salgado almoço", bankDescription: "Manoel Marcos Rodrig", nameSource: "history", categoryId: categoryId("Alimentação") });
+  });
+});
+
+describe("impressão digital e duplicatas exatas", () => {
+  const p = (date: string, amount: number, description = "Cafe"): ParsedTransaction => ({ date, amount, description, type: "expense" });
+
+  it("numera linhas idênticas no mesmo arquivo", () => {
+    const [a, b, c] = importFingerprints([p("2026-01-01", 5), p("2026-01-01", 5), p("2026-01-02", 5)]);
+    expect(b).toBe(`${a}#2`);
+    expect(c).not.toBe(a);
+  });
+
+  it("reconhece linha já importada mesmo renomeada e com valor abatido", () => {
+    const [fp] = importFingerprints([p("2026-11-04", 217.6, "Berzerk")]);
+    const saved = tx({ date: "2026-11-04", amount: 102.8, description: "Roupas", import_refs: [fp] });
+    expect(findDuplicates([p("2026-11-04", 217.6, "Berzerk")], [saved])).toEqual([true]);
+  });
+
+  it("transação importada não entra na regra de data e valor", () => {
+    // Já se sabe exatamente qual linha ela representa: outra linha de mesmo
+    // valor e data não é ela.
+    const saved = tx({ date: "2026-01-01", amount: 5, import_refs: ["outra-linha"] });
+    expect(findDuplicates([p("2026-01-01", 5)], [saved])).toEqual([false]);
+  });
+});
+
+describe("reembolso abatido da despesa", () => {
+  const ctx = {
+    categories: CATEGORIES, memory: new Map(), existing: [] as Transaction[], transactions: [] as Transaction[],
+    cards: [] as Card[], invoicePayments: [] as InvoicePayment[], today: "2026-12-31",
+  };
+  const planOpts = (transactions: Transaction[] = []) => ({
+    categories: CATEGORIES, transactions, creditCard: null, invoiceMonthFor: () => "2026-12",
+  });
+  const rowsOf = () => buildImportRows([
+    { date: "2026-11-04", amount: 217.6, description: "Berzerk", type: "expense" },
+    { date: "2026-11-05", amount: 114.8, description: "Thiago Pani", type: "income" },
+  ], ctx);
+  const asReimbursementOf = (rows: ImportRow[], target: ImportRow["reimbursementTarget"]) =>
+    rows.map((r) => (r.id === "1" ? { ...r, kind: "reimbursement" as const, reimbursementTarget: target } : r));
+
+  it("sugere as despesas maiores, até 60 dias antes", () => {
+    const rows = rowsOf();
+    const saved = [tx({ id: "velha", date: "2026-08-01", amount: 500 }), tx({ id: "ok", date: "2026-10-20", amount: 300 }), tx({ id: "pequena", date: "2026-11-01", amount: 50 })];
+    expect(reimbursementOptions(rows[1], rows, saved).map((o) => reimbursementTargetKey(o.target))).toEqual(["row:0", "tx:ok"]);
+  });
+
+  it("abate da despesa deste extrato e guarda as duas linhas", () => {
+    const rows = asReimbursementOf(rowsOf(), { kind: "row", rowId: "0" });
+    const plan = planImport(rows, planOpts());
+    if ("error" in plan) throw new Error(plan.error);
+    expect(plan.inserts).toHaveLength(1);
+    expect(plan.inserts[0].transaction).toMatchObject({ amount: 102.8, bank_description: "Berzerk", import_refs: [rows[0].fingerprint, rows[1].fingerprint] });
+    expect(plan.inserts[0].transaction.notes).toContain("Thiago Pani");
+    expect(plan.reimbursementRowIds).toEqual(["1"]);
+  });
+
+  it("abate de uma despesa já gravada (mês passado)", () => {
+    const saved = tx({ id: "b", date: "2026-10-30", amount: 217.6, description: "Roupas", notes: "loja", import_refs: ["ref-compra"] });
+    const rows = asReimbursementOf(rowsOf(), { kind: "transaction", transactionId: "b" });
+    const plan = planImport(rows, planOpts([saved]));
+    if ("error" in plan) throw new Error(plan.error);
+    expect(plan.updates[0].transaction).toMatchObject({ id: "b", amount: 102.8, import_refs: ["ref-compra", rows[1].fingerprint] });
+    expect(plan.updates[0].transaction.notes).toMatch(/^loja\nReembolso de/);
+    expect(plan.inserts.map((i) => i.rowId)).toEqual(["0"]); // a compra deste extrato segue normal
+  });
+
+  it("recusa reembolso de despesa desmarcada", () => {
+    const rows = asReimbursementOf(rowsOf(), { kind: "row", rowId: "0" }).map((r) => (r.id === "0" ? { ...r, include: false } : r));
+    expect(planImport(rows, planOpts())).toEqual({ error: expect.stringContaining("precisa estar marcada") });
+  });
+
+  it("recusa reembolso que cobre o valor todo", () => {
+    const rows = asReimbursementOf(rowsOf(), { kind: "row", rowId: "0" }).map((r) => (r.id === "1" ? { ...r, amount: 217.6 } : r));
+    expect(planImport(rows, planOpts())).toEqual({ error: expect.stringContaining("valor todo") });
+  });
+
+  it("recusa reembolso sem despesa escolhida", () => {
+    expect(planImport(asReimbursementOf(rowsOf(), null), planOpts())).toEqual({ error: expect.stringContaining("de qual despesa") });
+  });
+
+  it("transação comum leva o nome do banco e a impressão digital", () => {
+    const plan = planImport(rowsOf(), planOpts());
+    if ("error" in plan) throw new Error(plan.error);
+    expect(plan.inserts.map((i) => i.transaction.import_refs?.length)).toEqual([1, 1]);
+    expect(plan.inserts[1].transaction).toMatchObject({ type: "income", amount: 114.8 });
   });
 });

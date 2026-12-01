@@ -12,12 +12,14 @@ import { readXlsxRows } from "../../lib/xlsxReader";
 import { detectStatementProfile, reconciliationGap } from "../../lib/statementProfiles";
 import type { StatementBalances } from "../../lib/statementProfiles";
 import {
-  buildCategoryHistory, buildImportRows, findNewDuplicates, isRowDuplicate, merchantKey, suggestInvoiceTarget,
+  buildImportMemory, buildImportRows, findNewDuplicates, importFingerprints, isRowDuplicate, merchantKey, planImport,
+  reimbursementOptions, reimbursementTargetKey, suggestInvoiceTarget,
 } from "../../lib/importSuggestions";
 import type { ImportRow, SuggestionSource } from "../../lib/importSuggestions";
 import { Modal } from "./shared/Modal";
 import { Button } from "./ui/button";
 import { Label } from "./ui/label";
+import { Input } from "./ui/input";
 import { Checkbox } from "./ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 
@@ -91,7 +93,8 @@ function invoiceOptions(paidAt: string): string[] {
 export function ImportTransactionsModal({ open, onClose }: ImportTransactionsModalProps) {
   const {
     categories, transactions, cards, invoicePayments,
-    addTransactionsBulk, addInvoicePayment, fetchTransactionsInRange, fetchInvoicePayments,
+    addTransactionsBulk, addInvoicePayment, updateTransaction,
+    fetchTransactionsInRange, fetchTransactionsByImportRefs, fetchInvoicePayments,
   } = useFinance();
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Trava síncrona contra clique duplo em "Importar": o estado `importing`
@@ -125,15 +128,23 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
     onClose();
   }
 
+  /** O que já está gravado e pode colidir com o extrato: o período dele e
+   * tudo que já leva alguma das impressões digitais (de qualquer data). */
+  async function fetchExisting(parsed: ParsedTransaction[], fingerprints: string[]): Promise<Transaction[]> {
+    const [from, to] = dateRange(parsed);
+    const [inRange, byRefs] = await Promise.all([fetchTransactionsInRange(from, to), fetchTransactionsByImportRefs(fingerprints)]);
+    const byId = new Map([...inRange, ...byRefs].map(t => [t.id, t]));
+    return [...byId.values()];
+  }
+
   async function buildPreview(parsed: ParsedTransaction[]) {
     setLoadingPreview(true);
     try {
-      const [from, to] = dateRange(parsed);
-      const existingInRange = await fetchTransactionsInRange(from, to);
+      const existing = await fetchExisting(parsed, importFingerprints(parsed));
       setPreviewRows(buildImportRows(parsed, {
         categories,
-        history: buildCategoryHistory(transactions),
-        existingInRange,
+        memory: buildImportMemory(transactions),
+        existing,
         transactions,
         cards,
         invoicePayments,
@@ -239,86 +250,108 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
     await buildPreview(parsed);
   }
 
-  function updateRow(index: number, patch: Partial<ImportRow>) {
-    setPreviewRows(prev => prev.map((r, i) => i === index ? { ...r, ...patch } : r));
+  function updateRow(id: string, patch: Partial<ImportRow>) {
+    setPreviewRows(prev => prev.map(r => r.id === id ? { ...r, ...patch } : r));
   }
-  function toggleInclude(index: number) {
-    setPreviewRows(prev => prev.map((r, i) => i === index ? { ...r, include: !r.include } : r));
+  function toggleInclude(id: string) {
+    setPreviewRows(prev => prev.map(r => r.id === id ? { ...r, include: !r.include } : r));
+  }
+  /** Linhas do mesmo estabelecimento (pelo nome do banco), mesmo tipo. */
+  function sameMerchant(a: ImportRow, b: ImportRow): boolean {
+    const key = merchantKey(a.bankDescription);
+    return a.id !== b.id && a.type === b.type && key !== "" && merchantKey(b.bankDescription) === key;
   }
   // Escolher a categoria de uma linha aplica a mesma escolha às outras
   // linhas do mesmo estabelecimento que ainda estão com a sugestão automática
   // (3 compras no "Uni Acai" = 1 clique, não 3). Linhas já escolhidas à mão
   // não são tocadas.
-  function updateCategory(index: number, categoryId: string) {
+  function updateCategory(id: string, categoryId: string) {
     setPreviewRows(prev => {
-      const target = prev[index];
-      const key = merchantKey(target.description);
-      return prev.map((r, i) => {
-        if (i === index) return { ...r, categoryId, categorySource: null };
-        if (r.categorySource !== null && r.type === target.type && key && merchantKey(r.description) === key) {
-          return { ...r, categoryId, categorySource: null };
-        }
+      const target = prev.find(r => r.id === id);
+      if (!target) return prev;
+      return prev.map(r => r.id === id || (r.categorySource !== null && sameMerchant(target, r))
+        ? { ...r, categoryId, categorySource: null }
+        : r);
+    });
+  }
+  function updateName(id: string, description: string) {
+    updateRow(id, { description, nameSource: "user" });
+  }
+  // Ao sair do campo, o nome vale também pras outras linhas do mesmo lugar
+  // que o usuário ainda não renomeou (as 4 do "Manoel Marcos" de uma vez).
+  // Nome apagado volta pro do banco.
+  function commitName(id: string) {
+    setPreviewRows(prev => {
+      const target = prev.find(r => r.id === id);
+      if (!target) return prev;
+      const description = target.description.trim().slice(0, 120) || target.bankDescription;
+      return prev.map(r => {
+        if (r.id === id) return { ...r, description };
+        if (r.nameSource !== "user" && sameMerchant(target, r)) return { ...r, description, nameSource: "user" };
         return r;
       });
     });
   }
-  function updatePaymentMethod(index: number, value: string) {
-    updateRow(index, { paymentMethod: isPaymentMethod(value) ? value : null });
+  function updatePaymentMethod(id: string, value: string) {
+    updateRow(id, { paymentMethod: isPaymentMethod(value) ? value : null });
   }
   // Extrato de cartão de crédito inteiro, por exemplo: tudo é crédito, não
-  // faz sentido trocar linha por linha. Pagamentos de fatura ficam de fora.
+  // faz sentido trocar linha por linha. Só vale pras transações comuns.
   function setPaymentMethodForAll(value: string) {
     const paymentMethod = isPaymentMethod(value) ? value : null;
-    setPreviewRows(prev => prev.map(r => r.kind === "invoicePayment" ? r : { ...r, paymentMethod }));
+    setPreviewRows(prev => prev.map(r => r.kind === "transaction" ? { ...r, paymentMethod } : r));
   }
-  // Pagamento de fatura alterna entre "pagamento da fatura" e "despesa";
-  // o resto entre receita e despesa.
-  function toggleKindOrType(index: number) {
-    const row = previewRows[index];
-    if (row.looksLikeInvoicePayment && cards.length > 0) {
-      if (row.kind === "invoicePayment") {
-        updateRow(index, { kind: "transaction" });
-      } else {
-        const invoiceTarget = row.invoiceTarget ?? suggestInvoiceTarget(row.amount, row.date, cards, transactions, invoicePayments);
-        updateRow(index, { kind: "invoicePayment", invoiceTarget });
-      }
-      return;
+  /** O que a linha vira: despesa, receita, reembolso (só receitas) ou
+   * pagamento de fatura (só o que parece pagamento de fatura, com cartão). */
+  function kindOptions(row: ImportRow): { value: string; label: string }[] {
+    const options = [{ value: "expense", label: "Despesa" }, { value: "income", label: "Receita" }];
+    if (row.type === "income" || row.kind === "reimbursement") options.push({ value: "reimbursement", label: "Reembolso" });
+    if (row.looksLikeInvoicePayment && cards.length > 0) options.push({ value: "invoicePayment", label: "Fatura" });
+    return options;
+  }
+  function kindValue(row: ImportRow): string {
+    return row.kind === "transaction" ? row.type : row.kind;
+  }
+  function updateKind(id: string, value: string) {
+    const row = previewRows.find(r => r.id === id);
+    if (!row) return;
+    if (value === "invoicePayment") {
+      const invoiceTarget = row.invoiceTarget ?? suggestInvoiceTarget(row.amount, row.date, cards, transactions, invoicePayments);
+      updateRow(id, { kind: "invoicePayment", invoiceTarget });
+    } else if (value === "reimbursement") {
+      // Reembolso é sempre dinheiro que entrou.
+      const reimbursementTarget = row.reimbursementTarget ?? reimbursementOptions({ ...row, type: "income" }, previewRows, transactions)[0]?.target ?? null;
+      updateRow(id, { kind: "reimbursement", type: "income", reimbursementTarget });
+    } else if (value === "income" || value === "expense") {
+      updateRow(id, { kind: "transaction", type: value });
     }
-    updateRow(index, { type: row.type === "income" ? "expense" : "income" });
   }
-  function updateInvoiceCard(index: number, cardId: string) {
-    const row = previewRows[index];
-    if (!row.invoiceTarget) return;
-    updateRow(index, { invoiceTarget: { ...row.invoiceTarget, cardId } });
+  function updateReimbursementTarget(id: string, key: string) {
+    const row = previewRows.find(r => r.id === id);
+    if (!row) return;
+    const option = reimbursementOptions(row, previewRows, transactions).find(o => reimbursementTargetKey(o.target) === key);
+    if (option) updateRow(id, { reimbursementTarget: option.target });
   }
-  function updateInvoiceMonth(index: number, invoiceMonth: string) {
-    const row = previewRows[index];
-    if (!row.invoiceTarget) return;
-    updateRow(index, { invoiceTarget: { ...row.invoiceTarget, invoiceMonth } });
+  function updateInvoiceCard(id: string, cardId: string) {
+    const row = previewRows.find(r => r.id === id);
+    if (!row?.invoiceTarget) return;
+    updateRow(id, { invoiceTarget: { ...row.invoiceTarget, cardId } });
+  }
+  function updateInvoiceMonth(id: string, invoiceMonth: string) {
+    const row = previewRows.find(r => r.id === id);
+    if (!row?.invoiceTarget) return;
+    updateRow(id, { invoiceTarget: { ...row.invoiceTarget, invoiceMonth } });
   }
 
   const includedRows = previewRows.filter(r => r.include);
   const includedPayments = includedRows.filter(r => r.kind === "invoicePayment");
-  const includedTransactions = includedRows.filter(r => r.kind === "transaction");
   const duplicateCount = previewRows.filter(r => isRowDuplicate(r, invoicePayments)).length;
   const futureCount = previewRows.filter(r => r.isFuture).length;
   const invoicePaymentCount = previewRows.filter(r => r.looksLikeInvoicePayment).length;
+  const rememberedCount = previewRows.filter(r => r.nameSource === "history").length;
   const autoCategorizedCount = previewRows.filter(r => r.kind === "transaction" && (r.categorySource === "history" || r.categorySource === "keyword")).length;
-  const hasCreditRows = cards.length > 0 && includedTransactions.some(r => r.paymentMethod === "credit" && r.type === "expense");
+  const hasCreditRows = cards.length > 0 && includedRows.some(r => r.kind === "transaction" && r.paymentMethod === "credit" && r.type === "expense");
   const balanceGap = statementInfo?.balanceGap ?? null;
-
-  function toTransaction(r: ImportRow): Omit<Transaction, "id"> {
-    const card = r.paymentMethod === "credit" ? cards.find(c => c.id === creditCardId) : undefined;
-    return {
-      type: r.type,
-      amount: r.amount,
-      description: r.description,
-      category: r.categoryId,
-      date: r.date,
-      ...(r.paymentMethod ? { payment_method: r.paymentMethod } : {}),
-      ...(card ? { card_id: card.id, invoice_month: getInvoiceMonthForDate(r.date, card.closingDay, card.dueDay) } : {}),
-    };
-  }
 
   async function handleImport() {
     if (importLockRef.current) return;
@@ -326,8 +359,15 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
       toast.error("Selecione pelo menos uma transação pra importar.");
       return;
     }
-    if (includedTransactions.some(r => !categories.some(c => c.id === r.categoryId))) {
-      toast.error("Há linhas sem categoria válida — escolha uma categoria pra elas.");
+    // Valida tudo antes de gravar qualquer coisa.
+    const plan = planImport(previewRows, {
+      categories,
+      transactions,
+      creditCard: cards.find(c => c.id === creditCardId) ?? null,
+      invoiceMonthFor: (date, card) => getInvoiceMonthForDate(date, card.closingDay, card.dueDay),
+    });
+    if ("error" in plan) {
+      toast.error(plan.error);
       return;
     }
 
@@ -339,50 +379,67 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
       let freshExisting: Transaction[];
       let freshPayments: typeof invoicePayments;
       try {
-        const [from, to] = dateRange(previewRows);
-        [freshExisting, freshPayments] = await Promise.all([fetchTransactionsInRange(from, to), fetchInvoicePayments()]);
+        [freshExisting, freshPayments] = await Promise.all([
+          fetchExisting(previewRows, previewRows.map(r => r.fingerprint)),
+          fetchInvoicePayments(),
+        ]);
       } catch {
         toast.error("Não consegui conferir duplicatas agora. Verifique a conexão e tente de novo.");
         return;
       }
       const newDuplicates = findNewDuplicates(previewRows, freshExisting, invoicePayments, freshPayments);
       if (newDuplicates.length > 0) {
-        setPreviewRows(prev => prev.map((r, i) => newDuplicates.includes(i)
-          ? { ...r, include: false, duplicateTransaction: r.kind === "transaction" ? true : r.duplicateTransaction }
-          : r));
-        toast.warning(`${newDuplicates.length} transaç${newDuplicates.length === 1 ? "ão foi lançada" : "ões foram lançadas"} enquanto você revisava — desmarquei pra não duplicar. Confira e importe de novo.`);
+        setPreviewRows(prev => prev.map(r => newDuplicates.includes(r.id) ? { ...r, include: false, duplicateTransaction: true } : r));
+        toast.warning(`${newDuplicates.length} lançamento${newDuplicates.length === 1 ? " foi gravado" : "s foram gravados"} enquanto você revisava — desmarquei pra não duplicar. Confira e importe de novo.`);
         return;
       }
 
-      // Transações vão num insert só (tudo ou nada). Depois de gravadas,
-      // saem da prévia na hora — se um pagamento de fatura falhar em
-      // seguida, tentar de novo não duplica o que já entrou.
-      if (includedTransactions.length > 0) {
-        await addTransactionsBulk(includedTransactions.map(toTransaction));
-        setPreviewRows(prev => prev.filter(r => !(r.include && r.kind === "transaction")));
+      // Cada etapa, ao dar certo, tira da prévia o que gravou — se uma etapa
+      // seguinte falhar, tentar de novo não duplica o que já entrou.
+      // 1) transações novas (com os reembolsos de linhas deste extrato
+      //    abatidos): um insert só, tudo ou nada.
+      if (plan.inserts.length > 0) {
+        await addTransactionsBulk(plan.inserts.map(i => i.transaction));
+        const done = new Set([...plan.inserts.map(i => i.rowId), ...plan.reimbursementRowIds]);
+        setPreviewRows(prev => prev.filter(r => !done.has(r.id)));
       }
 
+      // 2) reembolsos abatidos de transações já gravadas.
+      let reimbursedDone = plan.reimbursementRowIds.length;
+      for (const update of plan.updates) {
+        try {
+          await updateTransaction(update.transaction);
+        } catch {
+          toast.error("Parte da importação foi gravada, mas um reembolso falhou. O que falta continua na lista pra tentar de novo.");
+          return;
+        }
+        reimbursedDone += update.rowIds.length;
+        setPreviewRows(prev => prev.filter(r => !update.rowIds.includes(r.id)));
+      }
+
+      // 3) pagamentos de fatura.
       let paymentsDone = 0;
       for (const r of includedPayments) {
         if (!r.invoiceTarget) continue;
         try {
           await addInvoicePayment({ cardId: r.invoiceTarget.cardId, invoiceMonth: r.invoiceTarget.invoiceMonth, amount: r.amount, paidAt: r.date, notes: "Importado do extrato" });
         } catch {
-          toast.error(`${includedTransactions.length} transações e ${paymentsDone} pagamento(s) de fatura importados; o resto falhou. Os que faltam continuam na lista pra tentar de novo.`);
+          toast.error("Parte da importação foi gravada, mas um pagamento de fatura falhou. O que falta continua na lista pra tentar de novo.");
           return;
         }
         paymentsDone += 1;
-        setPreviewRows(prev => prev.filter(p => p !== r));
+        setPreviewRows(prev => prev.filter(p => p.id !== r.id));
       }
 
       const parts = [];
-      if (includedTransactions.length > 0) parts.push(`${includedTransactions.length} transaç${includedTransactions.length === 1 ? "ão" : "ões"}`);
+      if (plan.inserts.length > 0) parts.push(`${plan.inserts.length} transaç${plan.inserts.length === 1 ? "ão" : "ões"}`);
+      if (reimbursedDone > 0) parts.push(`${reimbursedDone} reembolso${reimbursedDone === 1 ? "" : "s"} abatido${reimbursedDone === 1 ? "" : "s"}`);
       if (paymentsDone > 0) parts.push(`${paymentsDone} pagamento${paymentsDone === 1 ? "" : "s"} de fatura`);
-      toast.success(`Importado: ${parts.join(" e ")}.`);
+      toast.success(`Importado: ${parts.join(", ")}.`);
       reset();
       onClose();
     } catch (err) {
-      // addTransactionsBulk já mostrou o toast de erro; nada foi gravado.
+      // addTransactionsBulk já mostrou o toast de erro; nada foi gravado nessa etapa.
       console.error("Erro ao importar transações:", err);
     } finally {
       importLockRef.current = false;
@@ -391,7 +448,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
   }
 
   return (
-    <Modal open={open} onClose={handleClose} title="Importar Extrato" maxWidth={720}>
+    <Modal open={open} onClose={handleClose} title="Importar Extrato" maxWidth={step === "preview" ? 1000 : 720}>
       {step === "upload" && (
         <div className="space-y-4">
           <p style={{ color: "var(--muted-foreground)", fontSize: "0.85rem" }}>
@@ -464,6 +521,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
             {statementInfo && <>Extrato do {statementInfo.bankName} reconhecido. </>}
             {previewRows.length} lançamentos encontrados — {includedRows.length} selecionado{includedRows.length === 1 ? "" : "s"} pra importar.
             {autoCategorizedCount > 0 && <> {autoCategorizedCount} já vieram categorizados.</>}
+            {rememberedCount > 0 && <> {rememberedCount} com o nome que você deu antes.</>}
           </p>
           {balanceGap !== null && statementInfo?.balances && (
             balanceGap === 0 ? (
@@ -495,7 +553,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
           )}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span style={{ color: "var(--muted-foreground)", fontSize: "0.78rem" }}>
-              Categoria e forma de pagamento sugeridas — confira antes de importar.
+              Dá pra renomear cada linha — o nome e a categoria ficam lembrados pros próximos extratos. Pix de amigo pagando a parte dele? Mude o tipo pra "Reembolso".
             </span>
             <Select value="" onValueChange={setPaymentMethodForAll}>
               <SelectTrigger className="w-48" size="sm" aria-label="Definir a forma de pagamento de todas as linhas">
@@ -523,47 +581,66 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
           )}
           <div className="rounded-xl overflow-y-auto" style={{ border: "1px solid var(--border)", maxHeight: 360 }}>
             <div className="divide-y" style={{ borderColor: "var(--border)" }}>
-              {previewRows.map((row, i) => {
+              {previewRows.map(row => {
                 const isPayment = row.kind === "invoicePayment";
+                const isReimbursement = row.kind === "reimbursement";
+                const reimbursedHere = previewRows
+                  .filter(r => r.include && r.kind === "reimbursement" && r.reimbursementTarget?.kind === "row" && r.reimbursementTarget.rowId === row.id)
+                  .reduce((sum, r) => sum + r.amount, 0);
                 const flags = [
+                  reimbursedHere > 0 && `reembolsado ${formatCurrency(reimbursedHere)} → fica ${formatCurrency(row.amount - reimbursedHere)}`,
                   row.postedDate && `no banco em ${toLocalDate(row.postedDate).toLocaleDateString("pt-BR")}`,
+                  row.description !== row.bankDescription && `no extrato: ${row.bankDescription}`,
+                  row.nameSource === "history" && "nome lembrado",
                   isRowDuplicate(row, invoicePayments) && "possível duplicata",
                   row.isFuture && "data futura",
                 ].filter(Boolean);
+                const amountColor = isPayment || isReimbursement ? "var(--foreground)" : row.type === "income" ? "var(--success)" : "var(--red)";
+                const kindColor = isPayment || isReimbursement
+                  ? { background: "rgba(99,102,241,0.15)", color: "var(--primary)" }
+                  : row.type === "income"
+                    ? { background: "rgba(16,217,164,0.15)", color: "var(--success)" }
+                    : { background: "rgba(239,68,68,0.15)", color: "var(--red)" };
                 return (
-                  <div key={i} className="flex flex-wrap sm:flex-nowrap items-center gap-2 p-2.5" style={{ opacity: row.include ? 1 : 0.55 }}>
-                    <Checkbox checked={row.include} onCheckedChange={() => toggleInclude(i)} aria-label={`Incluir "${row.description}" na importação`} />
+                  <div key={row.id} className="flex flex-wrap sm:flex-nowrap items-center gap-2 p-2.5" style={{ opacity: row.include ? 1 : 0.55 }}>
+                    <Checkbox checked={row.include} onCheckedChange={() => toggleInclude(row.id)} aria-label={`Incluir "${row.description}" na importação`} />
                     <div className="flex-1 min-w-0 basis-full sm:basis-auto">
-                      <p className="truncate" style={{ fontSize: "0.8rem", color: "var(--foreground)" }} title={row.rawText ?? row.description}>{row.description}</p>
-                      <p style={{ fontSize: "0.7rem", color: "var(--muted-foreground)" }}>
+                      <Input
+                        value={row.description}
+                        onChange={(e) => updateName(row.id, e.target.value)}
+                        onBlur={() => commitName(row.id)}
+                        onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                        maxLength={120}
+                        aria-label={`Nome de "${row.bankDescription}"`}
+                        title={row.rawText ?? row.bankDescription}
+                        className="h-7 px-2"
+                        style={{ fontSize: "0.8rem" }}
+                      />
+                      <p className="truncate mt-0.5" style={{ fontSize: "0.7rem", color: "var(--muted-foreground)" }}>
                         {toLocalDate(row.date).toLocaleDateString("pt-BR")}
                         {flags.map(f => ` · ${f}`)}
-                        {!isPayment && row.categorySource && SOURCE_LABEL[row.categorySource] && (
+                        {row.kind === "transaction" && row.categorySource && SOURCE_LABEL[row.categorySource] && (
                           <span title="Categoria escolhida automaticamente — confira">
                             {" · "}<Sparkles size={10} style={{ display: "inline", verticalAlign: "-1px" }} /> {SOURCE_LABEL[row.categorySource]}
                           </span>
                         )}
                       </p>
                     </div>
-                    <button type="button" onClick={() => toggleKindOrType(i)}
-                      aria-label={`Mudar tipo de "${row.description}"`}
-                      title={row.looksLikeInvoicePayment && cards.length > 0 ? "Alternar entre pagamento de fatura e despesa" : "Alternar entre receita e despesa"}
-                      className="px-2 py-1 rounded-lg text-xs shrink-0"
-                      style={{
-                        background: isPayment ? "rgba(99,102,241,0.15)" : row.type === "income" ? "rgba(16,217,164,0.15)" : "rgba(239,68,68,0.15)",
-                        color: isPayment ? "var(--primary)" : row.type === "income" ? "var(--success)" : "var(--red)",
-                      }}>
-                      {isPayment ? "Fatura" : row.type === "income" ? "Receita" : "Despesa"}
-                    </button>
+                    <Select value={kindValue(row)} onValueChange={(v) => updateKind(row.id, v)}>
+                      <SelectTrigger className="w-28 shrink-0 text-xs" size="sm" aria-label={`Tipo de "${row.description}"`} style={kindColor}><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {kindOptions(row).map(o => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
                     {isPayment && row.invoiceTarget ? (
                       <>
-                        <Select value={row.invoiceTarget.cardId} onValueChange={(v) => updateInvoiceCard(i, v)}>
+                        <Select value={row.invoiceTarget.cardId} onValueChange={(v) => updateInvoiceCard(row.id, v)}>
                           <SelectTrigger className="w-36 shrink-0" size="sm" aria-label={`Cartão de "${row.description}"`}><SelectValue /></SelectTrigger>
                           <SelectContent>
                             {cards.map(c => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}
                           </SelectContent>
                         </Select>
-                        <Select value={row.invoiceTarget.invoiceMonth} onValueChange={(v) => updateInvoiceMonth(i, v)}>
+                        <Select value={row.invoiceTarget.invoiceMonth} onValueChange={(v) => updateInvoiceMonth(row.id, v)}>
                           <SelectTrigger className="w-32 shrink-0" size="sm" aria-label={`Fatura paga por "${row.description}"`}><SelectValue /></SelectTrigger>
                           <SelectContent>
                             {[...new Set([...invoiceOptions(row.date), row.invoiceTarget.invoiceMonth])].sort().map(m => (
@@ -572,15 +649,21 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
                           </SelectContent>
                         </Select>
                       </>
+                    ) : isReimbursement ? (
+                      <ReimbursementSelect
+                        row={row}
+                        options={reimbursementOptions(row, previewRows, transactions)}
+                        onChange={(key) => updateReimbursementTarget(row.id, key)}
+                      />
                     ) : (
                       <>
-                        <Select value={row.categoryId} onValueChange={(v) => updateCategory(i, v)}>
+                        <Select value={row.categoryId} onValueChange={(v) => updateCategory(row.id, v)}>
                           <SelectTrigger className="w-36 shrink-0" size="sm" aria-label={`Categoria de "${row.description}"`}><SelectValue placeholder="Categoria" /></SelectTrigger>
                           <SelectContent>
                             {categories.map(c => <SelectItem key={c.id} value={c.id}>{c.icon} {c.name}</SelectItem>)}
                           </SelectContent>
                         </Select>
-                        <Select value={row.paymentMethod ?? NONE} onValueChange={(v) => updatePaymentMethod(i, v)}>
+                        <Select value={row.paymentMethod ?? NONE} onValueChange={(v) => updatePaymentMethod(row.id, v)}>
                           <SelectTrigger className="w-32 shrink-0" size="sm" aria-label={`Forma de pagamento de "${row.description}"`}><SelectValue /></SelectTrigger>
                           <SelectContent>
                             {PAYMENT_METHODS.map(m => <SelectItem key={m.id} value={m.id}>{m.icon} {m.shortLabel}</SelectItem>)}
@@ -589,7 +672,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
                         </Select>
                       </>
                     )}
-                    <span className="shrink-0" style={{ fontFamily: "var(--font-mono)", fontSize: "0.8rem", fontWeight: 600, width: 84, textAlign: "right", color: isPayment ? "var(--foreground)" : row.type === "income" ? "var(--success)" : "var(--red)" }}>
+                    <span className="shrink-0" style={{ fontFamily: "var(--font-mono)", fontSize: "0.8rem", fontWeight: 600, width: 84, textAlign: "right", color: amountColor }}>
                       {formatCurrency(row.amount)}
                     </span>
                   </div>
@@ -622,5 +705,34 @@ function Notice({ tone, children }: { tone: keyof typeof NOTICE_TONES; children:
       <Icon size={15} style={{ color, flexShrink: 0, marginTop: 2 }} />
       <p style={{ color, fontSize: "0.78rem" }}>{children}</p>
     </div>
+  );
+}
+
+/** Escolha da despesa que um reembolso abate, com o valor que vai sobrar. */
+function ReimbursementSelect({ row, options, onChange }: {
+  row: ImportRow;
+  options: ReturnType<typeof reimbursementOptions>;
+  onChange: (key: string) => void;
+}) {
+  if (options.length === 0) {
+    return (
+      <span className="shrink-0" style={{ width: 272, fontSize: "0.72rem", color: "var(--warning)" }}>
+        Nenhuma despesa maior que esse valor nos últimos 60 dias.
+      </span>
+    );
+  }
+  return (
+    <Select value={row.reimbursementTarget ? reimbursementTargetKey(row.reimbursementTarget) : undefined} onValueChange={onChange}>
+      <SelectTrigger className="shrink-0" style={{ width: 272 }} size="sm" aria-label={`Despesa reembolsada por "${row.description}"`}>
+        <SelectValue placeholder="De qual despesa?" />
+      </SelectTrigger>
+      <SelectContent>
+        {options.map(o => (
+          <SelectItem key={reimbursementTargetKey(o.target)} value={reimbursementTargetKey(o.target)}>
+            {o.description} · {toLocalDate(o.date).toLocaleDateString("pt-BR")} · {formatCurrency(o.amount)} → fica {formatCurrency(o.amount - row.amount)}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
   );
 }
