@@ -536,7 +536,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
           )}
           {duplicateCount > 0 && (
             <Notice tone="warning">
-              {duplicateCount} parece{duplicateCount === 1 ? "" : "m"} já estar lançada{duplicateCount === 1 ? "" : "s"} (mesmo tipo e valor, na data da compra ou do lançamento) — vi{duplicateCount === 1 ? "eio" : "eram"} desmarcada{duplicateCount === 1 ? "" : "s"}. Marque se não for duplicata de verdade.
+              {duplicateCount} parece{duplicateCount === 1 ? "" : "m"} já estar lançada{duplicateCount === 1 ? "" : "s"} (já importada de um extrato antes, ou lançada à mão com o mesmo tipo, valor e data) — vi{duplicateCount === 1 ? "eio" : "eram"} desmarcada{duplicateCount === 1 ? "" : "s"}. Marque se não for duplicata de verdade.
             </Notice>
           )}
           {futureCount > 0 && (

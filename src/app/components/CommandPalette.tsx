@@ -5,6 +5,7 @@ import {
   Target, PiggyBank, TrendingUp, User, FileText, Search, Plus, CreditCard,
 } from "lucide-react";
 import { useFinance, formatCurrency, toLocalDate } from "../context/FinanceContext";
+import { splitGroupParts } from "../../lib/financeIndex";
 import type { TransactionType } from "../context/FinanceContext";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "./ui/dialog";
 import { Command, CommandInput, CommandList, CommandEmpty, CommandGroup, CommandItem, CommandShortcut } from "./ui/command";
@@ -119,7 +120,7 @@ export function CommandPalette() {
       if (t.split_group_id) {
         if (seenGroups.has(t.split_group_id)) continue;
         seenGroups.add(t.split_group_id);
-        const parts = transactions.filter((p) => p.split_group_id === t.split_group_id);
+        const parts = splitGroupParts(transactions, t.split_group_id);
         const mainCat = categories.find((c) => c.id === t.split_main_category);
         results.push({
           id: t.split_group_id,

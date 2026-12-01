@@ -6,6 +6,7 @@ import {
   useFinance, formatCurrency, getMonthName, getMonthTotals, getShortMonthName, getTodayDateInput, toLocalDate,
   getDistinctMonths, sumExpensesByCategory,
 } from "../context/FinanceContext";
+import { transactionsInMonth, transactionsOnDay } from "../../lib/financeIndex";
 import type { Category } from "../context/FinanceContext";
 import { Skeleton } from "./ui/skeleton";
 import { EmptyState } from "./shared/EmptyState";
@@ -63,7 +64,8 @@ export function Monthly() {
       setSelectedDay(null);
     }
   }
-  const txs = transactions.filter(t => t.date.startsWith(viewMonth));
+  // Cópias: a tela ordena essas listas no lugar, e as do índice são compartilhadas.
+  const txs = [...transactionsInMonth(transactions, viewMonth)];
   const { income, expense, balance } = getMonthTotals(transactions, viewMonth);
 
   const [year, month] = viewMonth.split("-").map(Number);
@@ -72,7 +74,7 @@ export function Monthly() {
 
   function getDayTxs(day: number) {
     const d = `${viewMonth}-${String(day).padStart(2, "0")}`;
-    return transactions.filter(t => t.date === d);
+    return [...transactionsOnDay(transactions, d)];
   }
 
   const monthlyCategorySpend = sumExpensesByCategory(transactions, viewMonth);

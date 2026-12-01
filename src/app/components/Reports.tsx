@@ -3,6 +3,7 @@ import { motion } from "motion/react";
 import { Download, CheckCircle } from "lucide-react";
 import { toast } from "sonner";
 import { useFinance, formatCurrency, getMonthName, getMonthTotals, toLocalDate, getDistinctMonths, sumExpensesByCategory } from "../context/FinanceContext";
+import { transactionsInMonth } from "../../lib/financeIndex";
 import { getPaymentMethodInfo } from "../../lib/paymentMethods";
 import { Skeleton } from "./ui/skeleton";
 
@@ -144,7 +145,7 @@ export function Reports() {
   }
 
   function getMonthStats(month: string) {
-    const txs = transactions.filter(t => t.date.startsWith(month));
+    const txs = [...transactionsInMonth(transactions, month)];
     const { income, expense, balance } = getMonthTotals(transactions, month);
     return { txs, count: txs.length, income, expense, balance };
   }

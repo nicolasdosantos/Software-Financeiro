@@ -1,4 +1,5 @@
 import type { Transaction } from "../app/context/FinanceContext";
+import { cardTransactions } from "./financeIndex";
 
 /**
  * Cartões de crédito e faturas — o mesmo modelo de Mobills/Organizze: cada
@@ -118,6 +119,34 @@ export function getTransactionInvoiceMonth(tx: Transaction, card: Card): string 
   return tx.invoice_month || getInvoiceMonthForDate(tx.date, card.closingDay, card.dueDay);
 }
 
+/** Compras de um cartão agrupadas por fatura. Em cache por (lista de
+ * compras do cartão, dias de fechamento/vencimento): a lista vem do índice
+ * de transações, então só muda quando as transações mudam — e trocar os
+ * dias do cartão gera outra chave. */
+const invoiceGroupsCache = new WeakMap<readonly Transaction[], Map<string, Map<string, Transaction[]>>>();
+
+function invoiceGroups(card: Card, transactions: Transaction[]): Map<string, Transaction[]> {
+  const cardTxs = cardTransactions(transactions, card.id);
+  const configKey = `${card.closingDay}|${card.dueDay}`;
+  let byConfig = invoiceGroupsCache.get(cardTxs);
+  if (!byConfig) {
+    byConfig = new Map();
+    invoiceGroupsCache.set(cardTxs, byConfig);
+  }
+  let groups = byConfig.get(configKey);
+  if (!groups) {
+    groups = new Map();
+    for (const t of cardTxs) {
+      const month = getTransactionInvoiceMonth(t, card);
+      const list = groups.get(month);
+      if (list) list.push(t);
+      else groups.set(month, [t]);
+    }
+    byConfig.set(configKey, groups);
+  }
+  return groups;
+}
+
 export interface InvoiceSummary {
   invoiceMonth: string;
   period: InvoicePeriod;
@@ -147,8 +176,7 @@ export function summarizeInvoice(
   payments: InvoicePayment[],
   today: string,
 ): InvoiceSummary {
-  const invoiceTransactions = transactions
-    .filter((t) => t.card_id === card.id && getTransactionInvoiceMonth(t, card) === invoiceMonth)
+  const invoiceTransactions = [...(invoiceGroups(card, transactions).get(invoiceMonth) ?? [])]
     .sort((a, b) => b.date.localeCompare(a.date));
   const total = invoiceTransactions.reduce((sum, t) => sum + (t.type === "expense" ? t.amount : -t.amount), 0);
   const invoicePayments = payments
@@ -177,9 +205,7 @@ export function listInvoiceMonths(
   today: string,
 ): string[] {
   const months = new Set<string>([getCurrentInvoiceMonth(today, card.closingDay, card.dueDay)]);
-  for (const t of transactions) {
-    if (t.card_id === card.id) months.add(getTransactionInvoiceMonth(t, card));
-  }
+  for (const month of invoiceGroups(card, transactions).keys()) months.add(month);
   for (const p of payments) {
     if (p.cardId === card.id) months.add(p.invoiceMonth);
   }
@@ -193,8 +219,7 @@ export function listInvoiceMonths(
  * fatura é paga, não quando ela fecha.
  */
 export function getCardUsedLimit(card: Card, transactions: Transaction[], payments: InvoicePayment[]): number {
-  const spent = transactions
-    .filter((t) => t.card_id === card.id)
+  const spent = cardTransactions(transactions, card.id)
     .reduce((sum, t) => sum + (t.type === "expense" ? t.amount : -t.amount), 0);
   const paid = payments.filter((p) => p.cardId === card.id).reduce((sum, p) => sum + p.amount, 0);
   return Math.max(0, spent - paid);
