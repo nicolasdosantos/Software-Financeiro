@@ -266,3 +266,14 @@ const CARD_INVOICE_PAYMENT = /\b(PAGTO|PGTO|PAGAMENTO|PAG)\.?\s*(DE\s+)?(FATURA|
 export function isCardInvoicePayment(text: string): boolean {
   return CARD_INVOICE_PAYMENT.test(stripAccents(text.toUpperCase()));
 }
+
+const REFUND = /\b(ESTORNO|ESTORNAD[AO]|DEVOLUCAO|DEVOLVID[AO]|CANCELAMENTO|CANCELAD[AO]|REEMBOLSO DE COMPRA|CHARGEBACK)\b/;
+
+/**
+ * Linha de extrato que é dinheiro de volta de uma compra ("Estorno de
+ * Compra", "Devolução", "Cancelamento"). Não é receita: abate a compra
+ * original (ou a anula, se o estorno for total).
+ */
+export function isRefund(text: string): boolean {
+  return REFUND.test(stripAccents(text.toUpperCase()));
+}

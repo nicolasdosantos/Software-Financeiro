@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { supabase } from "../../lib/supabase";
 import { fetchAllPages } from "../../lib/fetchAllPages";
 import { getTransactionIndex, isMonthKey } from "../../lib/financeIndex";
+import { applyRefund } from "../../lib/refunds";
 import { useAuth } from "./AuthContext";
 import type { PaymentMethod } from "../../lib/paymentMethods";
 import { getInvoiceMonthForDate } from "../../lib/cards";
@@ -182,6 +183,14 @@ interface FinanceContextType {
   fetchTransactionsByImportRefs: (refs: string[]) => Promise<Transaction[]>;
   /** Pagamentos de fatura direto do banco (mesmo motivo do de cima). */
   fetchInvoicePayments: () => Promise<InvoicePayment[]>;
+  /** Quais destas impressões digitais já foram tratadas sem virar
+   * transação (compra + estorno total) — tabela import_handled_refs. */
+  fetchHandledRefs: (refs: string[]) => Promise<Set<string>>;
+  /** Marca linhas de extrato como tratadas. Devolve false se a tabela ainda
+   * não existe (migração não rodada). */
+  addHandledRefs: (refs: string[]) => Promise<boolean>;
+  /** Estorno lançado à mão numa despesa (ver lib/refunds: applyRefund). */
+  refundTransaction: (id: string, amount: number, date: string) => Promise<void>;
   updateTransaction: (t: Transaction) => Promise<void>;
   deleteTransaction: (id: string) => Promise<void>;
   /** Define a mesma forma de pagamento em várias transações de uma vez (ex:
@@ -1066,6 +1075,61 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         throw error;
       }
       return data as Transaction[];
+    },
+
+    fetchHandledRefs: async (refs) => {
+      if (refs.length === 0) return new Set();
+      const user = await requireUser();
+      const handled = new Set<string>();
+      // Em lotes: os valores vão na URL (filtro `in`).
+      for (let i = 0; i < refs.length; i += 100) {
+        const { data, error } = await supabase
+          .from("import_handled_refs")
+          .select("ref")
+          .eq("user_id", user.id)
+          .in("ref", refs.slice(i, i + 100));
+        if (error) {
+          if (isMissingTableError(error)) return handled;
+          console.error("Erro ao buscar linhas de extrato tratadas:", error);
+          throw error;
+        }
+        for (const row of data as { ref: string }[]) handled.add(row.ref);
+      }
+      return handled;
+    },
+
+    addHandledRefs: async (refs) => {
+      if (refs.length === 0) return true;
+      const user = await requireUser();
+      const { error } = await supabase
+        .from("import_handled_refs")
+        .upsert([...new Set(refs)].map((ref) => ({ user_id: user.id, ref, reason: "refund" })), { onConflict: "user_id,ref", ignoreDuplicates: true });
+      if (error) {
+        if (isMissingTableError(error)) return false;
+        console.error("Erro ao marcar linhas de extrato como tratadas:", error);
+        throw error;
+      }
+      return true;
+    },
+
+    // Usa as próprias ações do contexto (value.*): só roda depois de montado.
+    refundTransaction: async (id, amount, date) => {
+      const transaction = transactions.find((t) => t.id === id);
+      if (!transaction) throw new Error("Transação não encontrada.");
+      const result = applyRefund(transaction, amount, date);
+      if ("error" in result) {
+        toast.error(result.error);
+        throw new Error(result.error);
+      }
+      if (result.action === "update") {
+        await value.updateTransaction(result.transaction);
+        return;
+      }
+      await value.deleteTransaction(id);
+      const remembered = await value.addHandledRefs(result.handledRefs).catch(() => false);
+      if (!remembered && result.handledRefs.length > 0) {
+        toast.warning("Compra removida, mas sem a migração mais recente do supabase/schema.sql ela pode voltar se você reimportar o mesmo extrato.");
+      }
     },
 
     fetchInvoicePayments: async () => {

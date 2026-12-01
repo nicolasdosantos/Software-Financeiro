@@ -2,7 +2,7 @@ import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState } from
 import type { FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "motion/react";
-import { Plus, Search, Edit2, Trash2, ChevronUp, ChevronDown, ChevronRight, X, Copy, Ban, Upload, Wallet } from "lucide-react";
+import { Plus, Search, Edit2, Trash2, ChevronUp, ChevronDown, ChevronRight, X, Copy, Ban, Upload, Wallet, Undo2 } from "lucide-react";
 import { toast } from "sonner";
 import { useFinance, formatCurrency, getMonthName, getTodayDateInput, toLocalDate, getDistinctMonths } from "../context/FinanceContext";
 import type { Transaction, RecurringTransaction, NewRecurringTransaction, NewSplitTransaction } from "../context/FinanceContext";
@@ -15,6 +15,7 @@ import type { PaymentMethod, PaymentMethodKey } from "../../lib/paymentMethods";
 import { formatInvoiceMonth, getInvoiceMonthForDate, getInvoicePeriod } from "../../lib/cards";
 import type { Card } from "../../lib/cards";
 import { splitGroupParts, getTransactionIndex } from "../../lib/financeIndex";
+import { applyRefund } from "../../lib/refunds";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { useOpenAddFromNav } from "../hooks/useOpenAddFromNav";
 import { Modal } from "./shared/Modal";
@@ -788,13 +789,77 @@ function EditSplitGroupForm({ initial, onSave, onClose }: EditSplitGroupFormProp
   );
 }
 
+/** Estorno manual: só despesas avulsas (parte de compra dividida não — o
+ * valor de uma parte não é a compra). */
+function canRefund(tx: Transaction): boolean {
+  return tx.type === "expense" && !tx.split_group_id;
+}
+
+/** Valor e data do estorno, com a prévia do que vai acontecer (abate ou
+ * remove a compra) antes de confirmar. */
+function RefundForm({ transaction, onConfirm, onClose }: {
+  transaction: Transaction;
+  onConfirm: (amount: number, date: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [amount, setAmount] = useState(transaction.amount.toFixed(2));
+  const [date, setDate] = useState(getTodayDateInput());
+  const [saving, setSaving] = useState(false);
+  const value = Number(amount.replace(",", "."));
+  const result = applyRefund(transaction, value, date || getTodayDateInput());
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if ("error" in result || !date) return;
+    setSaving(true);
+    try {
+      await onConfirm(value, date);
+    } catch {
+      // O contexto já mostrou o erro; o formulário continua aberto.
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-4">
+      <p style={{ color: "var(--muted-foreground)", fontSize: "0.85rem" }}>
+        "{transaction.description}" · {formatCurrency(transaction.amount)} em {toLocalDate(transaction.date).toLocaleDateString("pt-BR")}
+      </p>
+      <div className="grid grid-cols-2 gap-3">
+        <div className="space-y-1.5">
+          <Label htmlFor="refund-amount">Valor estornado</Label>
+          <Input id="refund-amount" type="number" inputMode="decimal" step="0.01" min="0.01" max={transaction.amount}
+            value={amount} onChange={e => setAmount(e.target.value)} />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="refund-date">Data do estorno</Label>
+          <Input id="refund-date" type="date" value={date} onChange={e => setDate(e.target.value)} />
+        </div>
+      </div>
+      <p style={{ fontSize: "0.8rem", color: "error" in result || result.action === "delete" ? "var(--warning)" : "var(--muted-foreground)" }}>
+        {"error" in result
+          ? result.error
+          : result.action === "delete"
+            ? "Estorno do valor todo: a compra será removida (não dá pra desfazer)."
+            : `A compra passa a valer ${formatCurrency(result.transaction.amount)}, com o estorno anotado nas observações.`}
+      </p>
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="secondary" onClick={onClose} disabled={saving}>Cancelar</Button>
+        <Button type="submit" disabled={saving || "error" in result || !date}>{saving ? "Salvando..." : "Registrar estorno"}</Button>
+      </div>
+    </form>
+  );
+}
+
 export function Transactions() {
   const {
     transactions, categories, recurringTransactions,
     addTransaction, updateTransaction, deleteTransaction, setPaymentMethodBulk, setCardBulk, cards,
     addRecurringTransaction, cancelRecurringTransaction, addSplitTransaction, updateSplitGroup, deleteSplitGroup,
-    loading,
+    refundTransaction, loading,
   } = useFinance();
+  const [refundingTx, setRefundingTx] = useState<Transaction | null>(null);
   const location = useLocation();
   const navigate = useNavigate();
   const [search, setSearch] = useState("");
@@ -1001,6 +1066,11 @@ export function Transactions() {
                 <Ban size={13} />
               </button>
             )}
+            {canRefund(tx) && (
+              <button onClick={() => setRefundingTx(tx)} aria-label={`Registrar estorno de "${tx.description}"`} title="Registrar estorno" className="p-1.5 rounded-lg" style={{ color: "var(--muted-foreground)", background: "var(--secondary)" }}>
+                <Undo2 size={13} />
+              </button>
+            )}
             <button onClick={() => setDuplicatingTx(tx)} aria-label={`Duplicar transação "${tx.description}"`} className="p-1.5 rounded-lg" style={{ color: "var(--muted-foreground)", background: "var(--secondary)" }}>
               <Copy size={13} />
             </button>
@@ -1155,6 +1225,9 @@ export function Transactions() {
           <div className="flex items-center gap-1.5">
             {canCancelRecurring(tx, recurringTransactions) && (
               <button onClick={() => setCancelingRecurringId(tx.recurring_id!)} aria-label={`Cancelar recorrência de "${tx.description}"`} className="p-1.5 rounded-lg hover:bg-[var(--secondary)]" style={{ color: "var(--muted-foreground)" }}><Ban size={14} /></button>
+            )}
+            {canRefund(tx) && (
+              <button onClick={() => setRefundingTx(tx)} aria-label={`Registrar estorno de "${tx.description}"`} title="Registrar estorno" className="p-1.5 rounded-lg hover:bg-[var(--secondary)]" style={{ color: "var(--muted-foreground)" }}><Undo2 size={14} /></button>
             )}
             <button onClick={() => setDuplicatingTx(tx)} aria-label={`Duplicar transação "${tx.description}"`} className="p-1.5 rounded-lg hover:bg-[var(--secondary)]" style={{ color: "var(--muted-foreground)" }}><Copy size={14} /></button>
             <button onClick={() => setEditingTx(tx)} aria-label={`Editar transação "${tx.description}"`} className="p-1.5 rounded-lg hover:bg-blue-500/10" style={{ color: "var(--muted-foreground)" }}><Edit2 size={14} /></button>
@@ -1495,6 +1568,20 @@ export function Transactions() {
       <Modal open={editingGroup !== null} onClose={() => setEditingGroup(null)} title="Editar Compra Dividida">
         {editingGroup && (
           <EditSplitGroupForm initial={editingGroup} onSave={updateSplitGroup} onClose={() => setEditingGroup(null)} />
+        )}
+      </Modal>
+
+      <Modal open={refundingTx !== null} onClose={() => setRefundingTx(null)} title="Registrar estorno">
+        {refundingTx && (
+          <RefundForm
+            transaction={refundingTx}
+            onConfirm={async (amount, date) => {
+              await refundTransaction(refundingTx.id, amount, date);
+              toast.success(amount >= refundingTx.amount - 0.005 ? "Compra estornada e removida." : "Estorno registrado.");
+              setRefundingTx(null);
+            }}
+            onClose={() => setRefundingTx(null)}
+          />
         )}
       </Modal>
 
