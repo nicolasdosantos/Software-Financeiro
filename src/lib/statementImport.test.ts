@@ -1,9 +1,13 @@
 import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import type { Category, Transaction } from "../app/context/FinanceContext";
-import { parseFlexibleDate } from "./importParsers";
+import type { Card, InvoicePayment } from "./cards";
+import { isCardInvoicePayment, parseFlexibleDate } from "./importParsers";
 import type { ParsedTransaction } from "./importParsers";
-import { buildCategoryHistory, findDuplicates, merchantKey, suggestCategory } from "./importSuggestions";
+import {
+  buildCategoryHistory, buildImportRows, findDuplicates, findNewDuplicates, isDuplicatePayment, isRowDuplicate,
+  merchantKey, suggestCategory, suggestInvoiceTarget,
+} from "./importSuggestions";
 import { cleanMerchantName, detectStatementProfile, reconciliationGap } from "./statementProfiles";
 import { readXlsxRows } from "./xlsxReader";
 
@@ -107,6 +111,11 @@ describe("perfil Banco do Brasil", () => {
     expect(transactions.map((t) => t.paymentMethod)).toEqual(["debit", "pix", "pix", null]);
   });
 
+  it("deixa claro na descrição que é pagamento de fatura", () => {
+    const [row] = profile.parse([["02/01/2026", "Pagto Cartão Crédito", "02/01 10:00 OUROCARD VISA", "9", "-80,00", "Saída"]]).transactions;
+    expect(row).toMatchObject({ description: "Pagamento de fatura · Ourocard Visa", paymentMethod: null });
+  });
+
   it("acusa diferença quando falta transação", () => {
     expect(reconciliationGap(transactions.slice(1), balances!)).toBe(-20);
   });
@@ -173,5 +182,90 @@ describe("findDuplicates", () => {
 
   it("não confunde despesa com receita de mesmo valor", () => {
     expect(findDuplicates([row("2026-01-01", 10)], [tx({ type: "income" })])).toEqual([false]);
+  });
+});
+
+describe("pagamento de fatura de cartão", () => {
+  const card: Card = { id: "card-1", name: "Nubank", color: "", limit: null, closingDay: 3, dueDay: 10 };
+  const payment = (amount: number, date = "2026-01-10"): ParsedTransaction => ({
+    date, amount, type: "expense", description: "Pagto Cartao Credito", rawText: "Pagto Cartão Crédito 10/01 NUBANK",
+  });
+  const baseCtx = {
+    categories: CATEGORIES, history: new Map<string, string>(), existingInRange: [], transactions: [] as Transaction[],
+    cards: [card], invoicePayments: [] as InvoicePayment[], today: "2026-01-20",
+  };
+
+  it("reconhece os textos comuns de pagamento de fatura", () => {
+    expect(isCardInvoicePayment("Pagto Cartão Crédito")).toBe(true);
+    expect(isCardInvoicePayment("PAGAMENTO DE FATURA")).toBe(true);
+    expect(isCardInvoicePayment("Compra com Cartão")).toBe(false);
+    expect(isCardInvoicePayment("Pix - Enviado")).toBe(false);
+  });
+
+  it("acha a fatura em aberto com o mesmo valor", () => {
+    // Compra em 15/12 (depois do fechamento dia 3) cai na fatura que vence em 10/01.
+    const purchases = [tx({ amount: 300, date: "2025-12-15", card_id: "card-1", invoice_month: "2026-01" })];
+    expect(suggestInvoiceTarget(300, "2026-01-09", [card], purchases, [])).toEqual({ cardId: "card-1", invoiceMonth: "2026-01" });
+  });
+
+  it("sem valor igual, usa a fatura de vencimento mais próximo", () => {
+    expect(suggestInvoiceTarget(123, "2026-02-08", [card], [], [])).toEqual({ cardId: "card-1", invoiceMonth: "2026-02" });
+  });
+
+  it("vira pagamento da fatura quando há cartão", () => {
+    const [row] = buildImportRows([payment(300)], baseCtx);
+    expect(row).toMatchObject({ kind: "invoicePayment", include: true, paymentMethod: null });
+  });
+
+  it("sem cartão vira despesa comum", () => {
+    const [row] = buildImportRows([payment(300)], { ...baseCtx, cards: [] });
+    expect(row).toMatchObject({ kind: "transaction", include: true, looksLikeInvoicePayment: true });
+  });
+
+  it("sem cartão mas com compras no crédito lançadas, vem desmarcado (seria gasto em dobro)", () => {
+    const transactions = [tx({ payment_method: "credit", date: "2026-01-05" })];
+    const [row] = buildImportRows([payment(300)], { ...baseCtx, cards: [], transactions });
+    expect(row.include).toBe(false);
+  });
+
+  it("pagamento já registrado (até 3 dias de diferença) vem desmarcado", () => {
+    const invoicePayments = [{ id: "p", cardId: "card-1", invoiceMonth: "2026-01", amount: 300, paidAt: "2026-01-08" }];
+    const [row] = buildImportRows([payment(300)], { ...baseCtx, invoicePayments });
+    expect(isRowDuplicate(row, invoicePayments)).toBe(true);
+    expect(row.include).toBe(false);
+    expect(isDuplicatePayment(300, "2026-01-20", "card-1", invoicePayments)).toBe(false);
+  });
+});
+
+describe("buildImportRows / findNewDuplicates", () => {
+  const ctx = {
+    categories: CATEGORIES, history: new Map<string, string>(), existingInRange: [] as Transaction[], transactions: [] as Transaction[],
+    cards: [] as Card[], invoicePayments: [] as InvoicePayment[], today: "2026-01-20",
+  };
+  const row = (date: string, amount: number): ParsedTransaction => ({ date, amount, type: "expense", description: "Uber" });
+
+  it("desmarca lançamento com data futura", () => {
+    const rows = buildImportRows([row("2026-01-19", 10), row("2026-01-25", 10)], ctx);
+    expect(rows.map((r) => [r.isFuture, r.include])).toEqual([[false, true], [true, false]]);
+  });
+
+  it("usa a forma de pagamento do layout e, sem ela, o palpite pela descrição", () => {
+    const rows = buildImportRows([{ ...row("2026-01-02", 5), paymentMethod: null }, { ...row("2026-01-02", 6), description: "PIX ENVIADO" }], ctx);
+    expect(rows.map((r) => r.paymentMethod)).toEqual([null, "pix"]);
+  });
+
+  it("acusa só o que virou duplicata depois da prévia", () => {
+    const rows = buildImportRows([row("2026-01-02", 10), row("2026-01-03", 20), row("2026-01-04", 30)], {
+      ...ctx, existingInRange: [tx({ date: "2026-01-04", amount: 30 })],
+    });
+    rows[2].include = true; // usuário marcou mesmo sendo duplicata
+    const fresh = [tx({ date: "2026-01-04", amount: 30 }), tx({ date: "2026-01-03", amount: 20 })];
+    expect(findNewDuplicates(rows, fresh, [], [])).toEqual([1]);
+  });
+
+  it("ignora linhas desmarcadas", () => {
+    const rows = buildImportRows([row("2026-01-02", 10)], ctx);
+    rows[0].include = false;
+    expect(findNewDuplicates(rows, [tx({ date: "2026-01-02", amount: 10 })], [], [])).toEqual([]);
   });
 });

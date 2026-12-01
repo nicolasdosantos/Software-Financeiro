@@ -1,5 +1,5 @@
 import type { PaymentMethod } from "./paymentMethods";
-import { parseAmount, parseFlexibleDate, stripAccents } from "./importParsers";
+import { isCardInvoicePayment, parseAmount, parseFlexibleDate, stripAccents } from "./importParsers";
 import type { ParsedTransaction } from "./importParsers";
 
 /** Saldos que o próprio extrato informa — permitem conferir se a soma das
@@ -70,6 +70,9 @@ function resolveDayMonth(dayMonth: string, postedDate: string): string {
 }
 
 function bbPaymentMethod(entryType: string): PaymentMethod | null {
+  // Pagamento de fatura não é compra: a forma de pagamento "débito" que o
+  // "CARTAO" abaixo daria estaria errada.
+  if (isCardInvoicePayment(entryType)) return null;
   const t = stripAccents(entryType).toUpperCase();
   if (t.includes("PIX")) return "pix";
   if (t.includes("BOLETO") || t.includes("TITULO")) return "boleto";
@@ -79,6 +82,15 @@ function bbPaymentMethod(entryType: string): PaymentMethod | null {
   // fatura, não no extrato da conta). O IOF de compra no exterior acompanha.
   if (t.includes("CARTAO")) return "debit";
   return null;
+}
+
+/** Descrição final de uma linha: o estabelecimento/pessoa, ou o tipo do
+ * lançamento quando não há nome. Pagamento de fatura ganha o prefixo — só
+ * "Cartao Ourocard" na lista não diria o que foi. */
+function describe(entryType: string, merchant: string): string {
+  const entry = entryType.trim();
+  if (isCardInvoicePayment(entry)) return merchant ? `Pagamento de fatura · ${merchant}` : "Pagamento de fatura";
+  return merchant || entry || "Transação importada";
 }
 
 /**
@@ -127,10 +139,11 @@ const bancoDoBrasil: StatementProfile = {
       transactions.push({
         date,
         postedDate: date === postedDate ? undefined : postedDate,
-        description: merchant || entryType.trim() || "Transação importada",
+        description: describe(entryType, merchant),
         amount: Math.abs(amount),
         type: amount < 0 ? "expense" : "income",
         paymentMethod: bbPaymentMethod(entryType),
+        rawText: `${entryType} ${details}`.trim(),
       });
     }
 

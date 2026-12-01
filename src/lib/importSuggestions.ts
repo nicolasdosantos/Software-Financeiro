@@ -1,5 +1,8 @@
 import type { Category, Transaction, TransactionType } from "../app/context/FinanceContext";
-import { stripAccents } from "./importParsers";
+import { getInvoicePeriod, summarizeInvoice } from "./cards";
+import type { Card, InvoicePayment } from "./cards";
+import { guessPaymentMethod, isCardInvoicePayment, stripAccents } from "./importParsers";
+import type { PaymentMethod } from "./paymentMethods";
 import type { ParsedTransaction } from "./importParsers";
 
 /** De onde veio a categoria sugerida — a prévia mostra isso pro usuário
@@ -62,6 +65,11 @@ export function buildCategoryHistory(transactions: Transaction[]): Map<string, s
 // Só para despesas; testadas em ordem, a primeira que bater vence — por isso
 // Compras vem antes de Alimentação ("MERCADOLIVRE" não é supermercado).
 const KEYWORD_RULES: { category: string; pattern: RegExp }[] = [
+  // Assinaturas e Contas não estão entre as categorias padrão: as regras só
+  // valem pra quem criou uma categoria com esse nome (senão caem em Lazer/
+  // Moradia, mais abaixo).
+  { category: "assinaturas", pattern: /NETFLIX|SPOTIFY|DEEZER|DISNEY|PRIME VIDEO|AMAZON PRIME|HBO|GLOBOPLAY|YOUTUBE|DISCORD|NITRO|ICLOUD|APPLE COM|GOOGLE ONE|CHATGPT|OPENAI|ASSINATURA|MENSALIDADE/ },
+  { category: "contas", pattern: /ENERGIA|ELETRIC|SABESP|SANEAMENTO|AGUA |GAS |INTERNET|TELEFONE|VIVO|CLARO|\bTIM\b|\bOI\b|CONDOMIN/ },
   { category: "compras", pattern: /SHOP|MAGAZ|AMAZON|MERCADOLIVRE|MERCADO LIVRE|SHEIN|SHOPEE|ALIEXPRESS|LOJA|BRINQUEDO|RENNER|RIACHUELO|\bC A\b|CENTAURO|DECATHLON/ },
   { category: "alimentacao", pattern: /ACAI|PASTEL|BURG|LANCH|PIZZ|RESTAUR|CANTINA|CATINA|PADARIA|PANIFIC|MERCADO|SUPERMERC|ATACAD|IFOOD|RAPPI|FRUT|HORTI|ACOUGUE|SORVET|CAFE|DOCES|BAR |CHURRAS|SUSHI|ADEGA|EMPORIO/ },
   { category: "transporte", pattern: /UBER|\b99\b|99APP|CABIFY|POSTO|COMBUST|IPIRANGA|SHELL|PETROBRAS|ESTACIONA|PEDAGIO|SEM PARAR|CONECTCAR|BILHETE|METRO|ONIBUS/ },
@@ -132,5 +140,171 @@ export function findDuplicates(parsed: ParsedTransaction[], existing: Transactio
       }
     }
     return false;
+  });
+}
+
+/** Onde registrar uma linha de pagamento de fatura: cartão + fatura. */
+export interface InvoicePaymentTarget {
+  cardId: string;
+  invoiceMonth: string;
+}
+
+function monthOffset(month: string, delta: number): string {
+  const [y, m] = month.split("-").map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function daysBetween(a: string, b: string): number {
+  return Math.abs(Date.parse(a) - Date.parse(b)) / 86_400_000;
+}
+
+/**
+ * Palpite de qual fatura um pagamento de `amount` feito em `paidAt` quitou:
+ * 1. uma fatura em aberto (de qualquer cartão) com exatamente esse valor
+ *    restante — o caso típico de pagar a fatura inteira;
+ * 2. senão, a fatura com vencimento mais próximo da data do pagamento, do
+ *    único cartão (ou do primeiro, se houver vários — o usuário confere).
+ * null quando não há cartão cadastrado.
+ */
+export function suggestInvoiceTarget(
+  amount: number,
+  paidAt: string,
+  cards: Card[],
+  transactions: Transaction[],
+  payments: InvoicePayment[],
+): InvoicePaymentTarget | null {
+  if (cards.length === 0) return null;
+  const paidMonth = paidAt.slice(0, 7);
+  const candidateMonths = [-1, 0, 1].map((d) => monthOffset(paidMonth, d));
+
+  for (const card of cards) {
+    for (const invoiceMonth of candidateMonths) {
+      const invoice = summarizeInvoice(card, invoiceMonth, transactions, payments, paidAt);
+      if (invoice.remaining > 0 && Math.abs(invoice.remaining - amount) < 0.005) return { cardId: card.id, invoiceMonth };
+    }
+  }
+
+  const card = cards[0];
+  const nearest = candidateMonths
+    .map((invoiceMonth) => ({ invoiceMonth, distance: daysBetween(getInvoicePeriod(invoiceMonth, card.closingDay, card.dueDay).dueDate, paidAt) }))
+    .sort((a, b) => a.distance - b.distance)[0];
+  return { cardId: card.id, invoiceMonth: nearest.invoiceMonth };
+}
+
+/** Pagamento de fatura já registrado no mesmo cartão, com o mesmo valor e
+ * até 3 dias de diferença (quem registra à mão costuma usar a data em que
+ * mandou pagar, não a que o banco debitou) — o mesmo extrato importado duas
+ * vezes não pode pagar a fatura duas vezes. */
+export function isDuplicatePayment(amount: number, paidAt: string, cardId: string, payments: InvoicePayment[]): boolean {
+  return payments.some((p) => p.cardId === cardId && Math.abs(p.amount - amount) < 0.005 && daysBetween(p.paidAt, paidAt) <= 3);
+}
+
+/** Uma linha da prévia de importação, já com todas as sugestões aplicadas. */
+export interface ImportRow extends ParsedTransaction {
+  categoryId: string;
+  /** De onde veio a categoria; null depois que o usuário escolheu à mão. */
+  categorySource: SuggestionSource | null;
+  paymentMethod: PaymentMethod | null;
+  /** O texto do banco diz que é pagamento de fatura de cartão. */
+  looksLikeInvoicePayment: boolean;
+  /** "invoicePayment" = vira pagamento de fatura do cartão, não despesa. */
+  kind: "transaction" | "invoicePayment";
+  invoiceTarget: InvoicePaymentTarget | null;
+  /** Bate com uma transação já gravada (ver findDuplicates). */
+  duplicateTransaction: boolean;
+  /** Data depois de hoje: lançamento agendado/futuro que o banco listou. */
+  isFuture: boolean;
+  include: boolean;
+}
+
+export interface ImportContext {
+  categories: Category[];
+  /** Tudo o que o usuário tem carregado — base do histórico de categorias. */
+  history: Map<string, string>;
+  /** Transações já gravadas no período do extrato (direto do banco). */
+  existingInRange: Transaction[];
+  /** Transações carregadas, usadas pra calcular faturas em aberto. */
+  transactions: Transaction[];
+  cards: Card[];
+  invoicePayments: InvoicePayment[];
+  today: string;
+}
+
+/** Se a linha (do jeito que está agora) já existe — como transação ou, se
+ * for pagamento de fatura, como pagamento já registrado. */
+export function isRowDuplicate(row: ImportRow, payments: InvoicePayment[]): boolean {
+  if (row.kind === "invoicePayment") {
+    return row.invoiceTarget !== null && isDuplicatePayment(row.amount, row.date, row.invoiceTarget.cardId, payments);
+  }
+  return row.duplicateTransaction;
+}
+
+/** Quem não tem cartão cadastrado mas lança compras como "crédito" já tem
+ * os gastos do cartão no app — o pagamento da fatura seria gasto em dobro. */
+function tracksCreditPurchases(transactions: Transaction[], today: string): boolean {
+  return transactions.some((t) => t.payment_method === "credit" && daysBetween(t.date, today) <= 120);
+}
+
+/**
+ * Monta a prévia: categoria sugerida, forma de pagamento, duplicatas,
+ * lançamentos futuros e pagamentos de fatura. Regras de "vem marcado ou
+ * não" (o usuário pode mudar qualquer uma na prévia):
+ * - duplicata ou data futura: desmarcada;
+ * - pagamento de fatura com cartão cadastrado: vira pagamento da fatura
+ *   (abate a fatura, não entra como gasto);
+ * - pagamento de fatura sem cartão: vira despesa comum — a não ser que o
+ *   usuário já lance compras no crédito, aí vem desmarcada (seria dobrado).
+ */
+export function buildImportRows(parsed: ParsedTransaction[], ctx: ImportContext): ImportRow[] {
+  const duplicates = findDuplicates(parsed, ctx.existingInRange);
+  const creditTracked = tracksCreditPurchases(ctx.transactions, ctx.today);
+
+  return parsed.map((p, i) => {
+    const looksLikeInvoicePayment = p.type === "expense" && isCardInvoicePayment(p.rawText ?? p.description);
+    const invoiceTarget = looksLikeInvoicePayment
+      ? suggestInvoiceTarget(p.amount, p.date, ctx.cards, ctx.transactions, ctx.invoicePayments)
+      : null;
+    const { categoryId, source } = suggestCategory(p, ctx.categories, ctx.history);
+
+    const row: ImportRow = {
+      ...p,
+      categoryId,
+      categorySource: source,
+      paymentMethod: p.paymentMethod !== undefined ? p.paymentMethod : guessPaymentMethod(p.description),
+      looksLikeInvoicePayment,
+      kind: invoiceTarget ? "invoicePayment" : "transaction",
+      invoiceTarget,
+      duplicateTransaction: duplicates[i],
+      isFuture: p.date > ctx.today,
+      include: true,
+    };
+    const doubleCounted = looksLikeInvoicePayment && !invoiceTarget && creditTracked;
+    row.include = !isRowDuplicate(row, ctx.invoicePayments) && !row.isFuture && !doubleCounted;
+    return row;
+  });
+}
+
+/**
+ * Re-checagem na hora de gravar, contra o banco de novo: se uma linha
+ * marcada estava livre na prévia mas agora já existe (importada em outra
+ * aba, lançada em outro aparelho enquanto o usuário revisava), devolve o
+ * índice dela. Linha que o usuário marcou sabendo que era duplicata não
+ * conta: essa decisão já foi dele.
+ */
+export function findNewDuplicates(
+  rows: ImportRow[],
+  freshExisting: Transaction[],
+  previewPayments: InvoicePayment[],
+  freshPayments: InvoicePayment[],
+): number[] {
+  const freshTransactionDuplicates = findDuplicates(rows, freshExisting);
+  return rows.flatMap((row, i) => {
+    if (!row.include) return [];
+    const wasDuplicate = isRowDuplicate(row, previewPayments);
+    const isDuplicateNow = row.kind === "invoicePayment"
+      ? isRowDuplicate(row, freshPayments)
+      : freshTransactionDuplicates[i];
+    return isDuplicateNow && !wasDuplicate ? [i] : [];
   });
 }

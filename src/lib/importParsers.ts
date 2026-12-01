@@ -13,6 +13,10 @@ export interface ParsedTransaction {
    * compra no cartão de sábado só entra na segunda). Serve pra também
    * reconhecer como duplicata algo que o usuário lançou à mão nessa data. */
   postedDate?: string;
+  /** Texto original do banco, antes da limpeza da descrição — tem pistas
+   * que a descrição limpa perde (ex: "Pagto Cartão Crédito"). Ausente = a
+   * própria descrição já é o texto original (OFX/CSV). */
+  rawText?: string;
 }
 
 /**
@@ -249,4 +253,16 @@ const PAYMENT_METHOD_RULES: { method: PaymentMethod; pattern: RegExp }[] = [
 export function guessPaymentMethod(description: string): PaymentMethod | null {
   const normalized = stripAccents(description.toUpperCase());
   return PAYMENT_METHOD_RULES.find((rule) => rule.pattern.test(normalized))?.method ?? null;
+}
+
+const CARD_INVOICE_PAYMENT = /\b(PAGTO|PGTO|PAGAMENTO|PAG)\.?\s*(DE\s+)?(FATURA|CARTAO(\s+DE)?\s+CREDITO|CARTAO\s+CRED)\b|\bFATURA\s+(DO\s+)?CARTAO\b/;
+
+/**
+ * Linha de extrato de conta que é o pagamento da fatura de um cartão de
+ * crédito ("Pagto Cartão Crédito", "Pagamento de Fatura"). Não é gasto
+ * novo: as compras já são lançadas no cartão, então importar isso como
+ * despesa contaria o mesmo dinheiro duas vezes.
+ */
+export function isCardInvoicePayment(text: string): boolean {
+  return CARD_INVOICE_PAYMENT.test(stripAccents(text.toUpperCase()));
 }

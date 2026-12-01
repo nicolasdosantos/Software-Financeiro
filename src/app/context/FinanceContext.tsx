@@ -163,6 +163,13 @@ interface FinanceContextType {
   loading: boolean;
   addTransaction: (t: Omit<Transaction, "id">) => Promise<void>;
   addTransactionsBulk: (t: Omit<Transaction, "id">[]) => Promise<void>;
+  /** Busca direto no banco as transações entre duas datas (inclusive). Usado
+   * pela importação de extrato pra checar duplicata contra o que está
+   * gravado de fato — o estado local pode estar desatualizado (outra aba,
+   * outro aparelho) ou incompleto. */
+  fetchTransactionsInRange: (from: string, to: string) => Promise<Transaction[]>;
+  /** Pagamentos de fatura direto do banco (mesmo motivo do de cima). */
+  fetchInvoicePayments: () => Promise<InvoicePayment[]>;
   updateTransaction: (t: Transaction) => Promise<void>;
   deleteTransaction: (id: string) => Promise<void>;
   /** Define a mesma forma de pagamento em várias transações de uma vez (ex:
@@ -946,6 +953,34 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       }
 
       setTransactions((prev) => [...(data as Transaction[]), ...prev]);
+    },
+
+    fetchTransactionsInRange: async (from, to) => {
+      const user = await requireUser();
+      const { data, error } = await supabase
+        .from("transactions")
+        .select("*")
+        .eq("user_id", user.id)
+        .gte("date", from)
+        .lte("date", to);
+
+      if (error) {
+        console.error("Erro ao buscar transações do período:", error);
+        throw error;
+      }
+      return data as Transaction[];
+    },
+
+    fetchInvoicePayments: async () => {
+      const user = await requireUser();
+      const { data, error } = await supabase.from("card_invoice_payments").select("*").eq("user_id", user.id);
+      if (error) {
+        // Banco ainda sem a tabela de cartões: não há pagamento nenhum.
+        if (isMissingTableError(error)) return [];
+        console.error("Erro ao buscar pagamentos de fatura:", error);
+        throw error;
+      }
+      return (data as InvoicePaymentRow[]).map(mapInvoicePayment);
     },
 
     updateTransaction: async (transaction) => {
