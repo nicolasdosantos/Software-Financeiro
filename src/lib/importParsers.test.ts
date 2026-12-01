@@ -4,6 +4,7 @@ import {
   guessColumnMapping,
   guessPaymentMethod,
   parseAmount,
+  parseOfxAmount,
   parseCsv,
   parseFlexibleDate,
   parseOfx,
@@ -241,5 +242,37 @@ describe("guessPaymentMethod", () => {
     expect(guessPaymentMethod("CREDITO EM CONTA SALARIO")).toBeNull();
     // "PIXEL" não é Pix
     expect(guessPaymentMethod("PIXEL STORE")).toBeNull();
+  });
+});
+
+describe("parseAmount — ponto de milhar sem centavos", () => {
+  it("lê \"1.500\" e \"1.234.567\" como milhar (antes virava 1,50 e 1,234)", () => {
+    expect(parseAmount("1.500")).toBe(1500);
+    expect(parseAmount("R$ 2.000")).toBe(2000);
+    expect(parseAmount("-1.500")).toBe(-1500);
+    expect(parseAmount("1.234.567")).toBe(1234567);
+  });
+
+  it("continua lendo decimais com ponto como decimal", () => {
+    expect(parseAmount("1.5")).toBe(1.5);
+    expect(parseAmount("57.50")).toBe(57.5);
+    expect(parseAmount("0.500")).toBe(0.5);
+    expect(parseAmount("1106.25")).toBe(1106.25); // número de planilha (xlsx)
+    expect(parseAmount("12.345,67")).toBeCloseTo(12345.67);
+  });
+});
+
+describe("parseOfxAmount", () => {
+  it("trata o separador único como decimal, seja ponto ou vírgula", () => {
+    expect(parseOfxAmount("-1500.00")).toBe(-1500);
+    expect(parseOfxAmount("-1500,00")).toBe(-1500);
+    expect(parseOfxAmount("-1.500")).toBe(-1.5);
+    expect(parseOfxAmount("42.95")).toBe(42.95);
+    expect(parseOfxAmount("120")).toBe(120);
+  });
+
+  it("cai no parseAmount com mais de um separador e devolve NaN para lixo", () => {
+    expect(parseOfxAmount("-1.234,56")).toBeCloseTo(-1234.56);
+    expect(Number.isNaN(parseOfxAmount("abc"))).toBe(true);
   });
 });

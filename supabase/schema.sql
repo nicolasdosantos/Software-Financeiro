@@ -630,3 +630,30 @@ alter table public.import_handled_refs add constraint import_handled_refs_reason
 
 -- Faz a API do Supabase enxergar as tabelas/colunas novas na hora.
 notify pgrst, 'reload schema';
+
+-- ============================================================================
+-- MIGRAÇÃO: impedir ocorrência recorrente duplicada (mesma série, mesma data)
+-- ============================================================================
+
+-- O catch-up das recorrências roda no navegador, ao abrir o app. Com duas
+-- abas ou dois aparelhos abrindo ao mesmo tempo, os dois geravam as mesmas
+-- ocorrências e o aluguel/assinatura do mês aparecia em dobro. Com esta
+-- constraint, a segunda tentativa é ignorada (o app faz upsert com
+-- ignoreDuplicates em (recurring_id, date) — ver insertRecurringOccurrences
+-- em FinanceContext.tsx).
+--
+-- Transações avulsas (recurring_id null) não são afetadas: numa constraint
+-- unique, NULLs nunca são iguais entre si.
+--
+-- ANTES de rodar, confira se já existem duplicatas (deve voltar 0 linhas);
+-- se voltar alguma, a constraint falha e as repetidas precisam ser apagadas
+-- antes (mantendo uma de cada):
+--   select recurring_id, date, count(*)
+--   from public.transactions
+--   where recurring_id is not null
+--   group by recurring_id, date
+--   having count(*) > 1;
+alter table public.transactions drop constraint if exists transactions_recurring_date_unique;
+alter table public.transactions add constraint transactions_recurring_date_unique unique (recurring_id, date);
+
+notify pgrst, 'reload schema';

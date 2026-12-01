@@ -38,6 +38,12 @@ export function parseAmount(raw: string): number {
   const lastDot = s.lastIndexOf(".");
   if (lastComma > lastDot) {
     s = s.replace(/\./g, "").replace(",", ".");
+  } else if (lastComma === -1 && /^\d{1,3}(\.\d{3})+$/.test(s) && !s.startsWith("0.")) {
+    // Só pontos, em grupos de 3 dígitos ("1.500", "1.234.567"): é o ponto
+    // de milhar brasileiro sem centavos, não decimal — antes "1.500" virava
+    // R$ 1,50. Um decimal de verdade com 3 casas ("12.345" = doze vírgula
+    // três) não aparece em valor de dinheiro; "0.500" continua decimal.
+    s = s.replace(/\./g, "");
   } else {
     s = s.replace(/,/g, "");
   }
@@ -45,6 +51,19 @@ export function parseAmount(raw: string): number {
   const value = parseFloat(s);
   if (Number.isNaN(value)) return NaN;
   return isNegative ? -value : value;
+}
+
+/** Valor do campo TRNAMT de um OFX. O padrão usa ponto decimal sem
+ * separador de milhar ("-1500.00"); alguns bancos brasileiros mandam vírgula
+ * decimal ("-1500,00"). Com um separador só, ele é sempre o decimal; com
+ * mais de um (fora do padrão), cai no parseAmount genérico. */
+export function parseOfxAmount(raw: string): number {
+  const s = raw.trim();
+  if ((s.match(/[.,]/g) ?? []).length <= 1) {
+    const value = parseFloat(s.replace(",", "."));
+    return Number.isNaN(value) ? NaN : value;
+  }
+  return parseAmount(s);
 }
 
 /** Tenta reconhecer "YYYY-MM-DD", "YYYY/MM/DD", "DD/MM/YYYY" (com "-" ou
@@ -99,9 +118,11 @@ export function parseOfx(content: string): ParsedTransaction[] {
     const rawDate = dateMatch[1];
     const date = `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}`;
 
-    // TRNAMT no padrão OFX usa ponto como decimal, mas parseAmount lida com
+    // TRNAMT no padrão OFX usa ponto como decimal (parseOfxAmount), então
+    // "1.500" ali é 1,5 — diferente de um CSV/planilha, onde parseAmount
+    // leria como milhar. Comentário original: parseAmount lida com
     // isso do mesmo jeito (sem vírgula, cai no caminho "ponto é decimal").
-    const rawAmount = parseAmount(amountMatch[1]);
+    const rawAmount = parseOfxAmount(amountMatch[1]);
     if (Number.isNaN(rawAmount)) continue;
 
     const memoMatch = block.match(/<MEMO>\s*([^\r\n<]+)/i);
