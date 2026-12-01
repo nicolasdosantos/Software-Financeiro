@@ -277,3 +277,14 @@ const REFUND = /\b(ESTORNO|ESTORNAD[AO]|DEVOLUCAO|DEVOLVID[AO]|CANCELAMENTO|CANC
 export function isRefund(text: string): boolean {
   return REFUND.test(stripAccents(text.toUpperCase()));
 }
+
+const OWN_TRANSFER = /\b(TRANSF(ERENCIA)?\.? ENTRE CONTAS|MESMA TITULARIDADE|MESMA TIT|TRANSF(ERENCIA)?\.? PROPRIA|CONTA PROPRIA|APLICACAO|APLIC\.?|RESGATE|RESG\.?|POUPANCA|RENDE FACIL|INVEST FACIL|CDB|LCI|LCA|TESOURO DIRETO)\b/;
+
+/**
+ * Linha que é dinheiro mudando de lugar entre contas do próprio usuário:
+ * transferência entre contas/mesma titularidade, ou aplicação/resgate na
+ * poupança e investimentos do banco. Não é gasto nem ganho.
+ */
+export function isOwnTransfer(text: string): boolean {
+  return OWN_TRANSFER.test(stripAccents(text.toUpperCase()));
+}

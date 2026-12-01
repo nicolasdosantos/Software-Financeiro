@@ -96,6 +96,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
     categories, transactions, cards, invoicePayments,
     addTransactionsBulk, addInvoicePayment, updateTransaction, deleteTransaction,
     fetchTransactionsInRange, fetchTransactionsByImportRefs, fetchInvoicePayments, fetchHandledRefs, addHandledRefs,
+    ownAccountNames, addOwnAccountNames,
   } = useFinance();
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Trava síncrona contra clique duplo em "Importar": o estado `importing`
@@ -148,6 +149,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
       const [existing, handledRefs] = await Promise.all([fetchExisting(parsed, fingerprints), fetchHandledRefs(fingerprints)]);
       setPreviewRows(buildImportRows(parsed, {
         handledRefs,
+        ownAccountNames,
         categories,
         memory: buildImportMemory(transactions),
         existing,
@@ -315,6 +317,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
       options.push({ value: "reimbursement", label: "Reembolso" }, { value: "refund", label: "Estorno" });
     }
     if (row.looksLikeInvoicePayment && cards.length > 0) options.push({ value: "invoicePayment", label: "Fatura" });
+    options.push({ value: "transfer", label: "Transferência" });
     return options;
   }
   function kindValue(row: ImportRow): string {
@@ -323,7 +326,9 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
   function updateKind(id: string, value: string) {
     const row = previewRows.find(r => r.id === id);
     if (!row) return;
-    if (value === "invoicePayment") {
+    if (value === "transfer") {
+      updateRow(id, { kind: "transfer" });
+    } else if (value === "invoicePayment") {
       const invoiceTarget = row.invoiceTarget ?? suggestInvoiceTarget(row.amount, row.date, cards, transactions, invoicePayments);
       updateRow(id, { kind: "invoicePayment", invoiceTarget });
     } else if (value === "refund") {
@@ -374,6 +379,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
     // Valida tudo antes de gravar qualquer coisa.
     const plan = planImport(previewRows, {
       categories,
+      ownAccountNames,
       transactions,
       creditCard: cards.find(c => c.id === creditCardId) ?? null,
       invoiceMonthFor: (date, card) => getInvoiceMonthForDate(date, card.closingDay, card.dueDay),
@@ -463,7 +469,23 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
         }
       }
 
-      // 4) pagamentos de fatura.
+      // 4) transferências entre contas próprias: só ficam marcadas como
+      //    tratadas (não são gasto nem ganho); o nome aprendido passa a ser
+      //    reconhecido sozinho nos próximos extratos.
+      if (plan.transferRefs.length > 0) {
+        const remembered = await addHandledRefs(plan.transferRefs, "transfer").catch(() => false);
+        if (!remembered) {
+          toast.warning("Transferências não gravadas como tratadas: rode a migração mais recente do supabase/schema.sql, senão elas voltam se você reimportar o mesmo extrato.");
+        }
+        setPreviewRows(prev => prev.filter(r => !plan.transferRowIds.includes(r.id)));
+      }
+      if (plan.newOwnAccountNames.length > 0) {
+        await addOwnAccountNames(plan.newOwnAccountNames).catch(() => {
+          toast.warning("Não consegui lembrar o nome da sua outra conta — da próxima vez marque a transferência de novo.");
+        });
+      }
+
+      // 5) pagamentos de fatura.
       let paymentsDone = 0;
       for (const r of includedPayments) {
         if (!r.invoiceTarget) continue;
@@ -480,6 +502,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
       const parts = [];
       if (plan.inserts.length > 0) parts.push(`${plan.inserts.length} transaç${plan.inserts.length === 1 ? "ão" : "ões"}`);
       if (reimbursedDone > 0) parts.push(`${reimbursedDone} reembolso${reimbursedDone === 1 ? "" : "s"}/estorno${reimbursedDone === 1 ? "" : "s"} aplicado${reimbursedDone === 1 ? "" : "s"}`);
+      if (plan.transferRowIds.length > 0) parts.push(`${plan.transferRowIds.length} transferência${plan.transferRowIds.length === 1 ? "" : "s"} entre suas contas (não contam como gasto)`);
       if (paymentsDone > 0) parts.push(`${paymentsDone} pagamento${paymentsDone === 1 ? "" : "s"} de fatura`);
       toast.success(`Importado: ${parts.join(", ")}.`);
       reset();
@@ -599,7 +622,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
           )}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span style={{ color: "var(--muted-foreground)", fontSize: "0.78rem" }}>
-              Dá pra renomear cada linha — o nome e a categoria ficam lembrados pros próximos extratos. Pix de amigo pagando a parte dele? Mude o tipo pra "Reembolso".
+              Dá pra renomear cada linha — o nome e a categoria ficam lembrados pros próximos extratos. Pix de amigo pagando a parte dele? Mude o tipo pra "Reembolso". Pix pra outra conta sua? "Transferência".
             </span>
             <Select value="" onValueChange={setPaymentMethodForAll}>
               <SelectTrigger className="w-48" size="sm" aria-label="Definir a forma de pagamento de todas as linhas">
@@ -630,6 +653,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
               {previewRows.map(row => {
                 const isPayment = row.kind === "invoicePayment";
                 const isReimbursement = row.kind === "reimbursement" || row.kind === "refund";
+                const isTransfer = row.kind === "transfer";
                 const reimbursedHere = previewRows
                   .filter(r => r.include && (r.kind === "reimbursement" || r.kind === "refund") && r.reimbursementTarget?.kind === "row" && r.reimbursementTarget.rowId === row.id)
                   .reduce((sum, r) => sum + r.amount, 0);
@@ -638,14 +662,17 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
                     ? "estornada por inteiro — compra e estorno não serão gravados"
                     : `abatido ${formatCurrency(reimbursedHere)} → fica ${formatCurrency(row.amount - reimbursedHere)}`),
                   row.looksLikeRefund && row.kind === "transaction" && "parece estorno, mas não achei a compra — mude o tipo pra Estorno e escolha",
+                  isTransfer && row.transferSource === "name" && "conta sua (nome lembrado)",
                   row.postedDate && `no banco em ${toLocalDate(row.postedDate).toLocaleDateString("pt-BR")}`,
                   row.description !== row.bankDescription && `no extrato: ${row.bankDescription}`,
                   row.nameSource === "history" && "nome lembrado",
                   isRowDuplicate(row, invoicePayments) && "possível duplicata",
                   row.isFuture && "data futura",
                 ].filter(Boolean);
-                const amountColor = isPayment || isReimbursement ? "var(--foreground)" : row.type === "income" ? "var(--success)" : "var(--red)";
-                const kindColor = isPayment || isReimbursement
+                const amountColor = isPayment || isReimbursement || isTransfer ? "var(--foreground)" : row.type === "income" ? "var(--success)" : "var(--red)";
+                const kindColor = isTransfer
+                  ? { background: "var(--secondary)", color: "var(--muted-foreground)" }
+                  : isPayment || isReimbursement
                   ? { background: "rgba(99,102,241,0.15)", color: "var(--primary)" }
                   : row.type === "income"
                     ? { background: "rgba(16,217,164,0.15)", color: "var(--success)" }
@@ -698,6 +725,10 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
                           </SelectContent>
                         </Select>
                       </>
+                    ) : isTransfer ? (
+                      <span className="shrink-0" style={{ width: 272, fontSize: "0.72rem", color: "var(--muted-foreground)" }}>
+                        Entre suas contas — não conta como gasto nem receita.
+                      </span>
                     ) : isReimbursement ? (
                       <ReimbursementSelect
                         row={row}

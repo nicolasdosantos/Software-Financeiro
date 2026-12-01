@@ -617,5 +617,16 @@ to authenticated
 using ((select auth.uid()) = user_id)
 with check ((select auth.uid()) = user_id);
 
+-- ============================================================================
+-- MIGRAÇÃO: transferência entre contas próprias
+-- ============================================================================
+
+-- Transferência entre contas do próprio usuário (Pix pra si mesmo, aplicação/
+-- resgate na poupança) também é tratada sem virar transação — não é gasto
+-- nem ganho. Mesmo mecanismo do estorno total.
+alter table public.import_handled_refs drop constraint if exists import_handled_refs_reason_check;
+alter table public.import_handled_refs add constraint import_handled_refs_reason_check
+  check (reason in ('refund', 'transfer'));
+
 -- Faz a API do Supabase enxergar as tabelas/colunas novas na hora.
 notify pgrst, 'reload schema';

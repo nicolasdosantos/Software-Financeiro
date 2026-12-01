@@ -4,11 +4,12 @@ import { motion, AnimatePresence } from "motion/react";
 import type { Variants } from "motion/react";
 import {
   User, Shield, Bell, Save, CheckCircle,
-  Mail, Phone, MapPin, Briefcase, KeyRound, LogOut, Sparkles, Palette,
+  Mail, Phone, MapPin, Briefcase, KeyRound, LogOut, Sparkles, Palette, ArrowLeftRight, X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "../context/AuthContext";
+import { useFinance } from "../context/FinanceContext";
 import { useNavigate } from "react-router-dom";
 import { ACCENT_COLORS, DEFAULT_ACCENT_COLOR_ID, applyAccentColor } from "../../lib/accentColors";
 
@@ -364,6 +365,8 @@ export function Profile() {
           </div>
         </motion.div>
 
+        <OwnAccountsCard variants={itemVariants} />
+
         {/* Notifications */}
         <motion.div variants={itemVariants} whileHover={{ y: -2 }}
           className="rounded-2xl p-4 sm:p-5 text-left transition-shadow"
@@ -492,6 +495,68 @@ export function Profile() {
         </motion.div>
 
       </div>
+    </motion.div>
+  );
+}
+
+/** "NICOLAS PICHITELI" -> "Nicolas Pichiteli" (os nomes ficam guardados em
+ * maiúsculas, sem acento, do jeito que a importação compara). */
+function displayName(key: string): string {
+  return key.toLowerCase().replace(/(^|\s)\S/g, (c) => c.toUpperCase());
+}
+
+/**
+ * Nomes que a importação de extrato reconhece como contas do próprio
+ * usuário: Pix de/para eles vira transferência (não é gasto nem ganho).
+ * São aprendidos sozinhos quando o usuário marca uma linha como
+ * "Transferência"; aqui dá pra remover um aprendido por engano.
+ */
+function OwnAccountsCard({ variants }: { variants: Variants }) {
+  const { ownAccountNames, removeOwnAccountName } = useFinance();
+  const [removing, setRemoving] = useState<string | null>(null);
+
+  async function remove(name: string) {
+    setRemoving(name);
+    try {
+      await removeOwnAccountName(name);
+      toast.success("Removido — Pix pra esse nome volta a contar como gasto/receita.");
+    } catch {
+      // O contexto já avisou.
+    } finally {
+      setRemoving(null);
+    }
+  }
+
+  return (
+    <motion.div variants={variants} whileHover={{ y: -2 }}
+      className="rounded-2xl p-4 sm:p-5 text-left transition-shadow"
+      style={{ background: "var(--card)", border: "1px solid var(--border)" }}>
+      <div className="flex items-center gap-2.5 mb-4">
+        <div className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0" style={{ background: "rgba(16,217,164,0.14)" }}>
+          <ArrowLeftRight size={15} style={{ color: "var(--success)" }} />
+        </div>
+        <h3 style={{ color: "var(--foreground)", fontWeight: 600 }}>Minhas contas em outros bancos</h3>
+      </div>
+      <p className="mb-3" style={{ color: "var(--muted-foreground)", fontSize: "0.8rem" }}>
+        Na importação de extrato, Pix de ou para estes nomes é transferência entre suas contas — não conta como gasto nem receita.
+        Um nome entra aqui quando você marca uma linha como "Transferência".
+      </p>
+      {ownAccountNames.length === 0 ? (
+        <p style={{ color: "var(--muted-foreground)", fontSize: "0.8rem", fontStyle: "italic" }}>Nenhum nome ainda.</p>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          {ownAccountNames.map(name => (
+            <span key={name} className="flex items-center gap-1.5 rounded-lg pl-2.5 pr-1 py-1" style={{ background: "var(--secondary)", fontSize: "0.8rem", color: "var(--foreground)" }}>
+              {displayName(name)}
+              <button type="button" onClick={() => remove(name)} disabled={removing !== null}
+                aria-label={`Remover ${displayName(name)} das suas contas`}
+                className="p-0.5 rounded hover:bg-red-500/10" style={{ color: "var(--muted-foreground)" }}>
+                <X size={12} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
     </motion.div>
   );
 }

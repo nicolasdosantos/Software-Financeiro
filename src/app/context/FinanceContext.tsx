@@ -188,7 +188,13 @@ interface FinanceContextType {
   fetchHandledRefs: (refs: string[]) => Promise<Set<string>>;
   /** Marca linhas de extrato como tratadas. Devolve false se a tabela ainda
    * não existe (migração não rodada). */
-  addHandledRefs: (refs: string[]) => Promise<boolean>;
+  addHandledRefs: (refs: string[], reason?: HandledRefReason) => Promise<boolean>;
+  /** Nomes (merchantKey) que o usuário marcou como contas dele em outros
+   * bancos — Pix de/para eles vira transferência na importação. Ficam no
+   * user_metadata (mesmo lugar do tema), valendo em qualquer aparelho. */
+  ownAccountNames: string[];
+  addOwnAccountNames: (names: string[]) => Promise<void>;
+  removeOwnAccountName: (name: string) => Promise<void>;
   /** Estorno lançado à mão numa despesa (ver lib/refunds: applyRefund). */
   refundTransaction: (id: string, amount: number, date: string) => Promise<void>;
   updateTransaction: (t: Transaction) => Promise<void>;
@@ -752,10 +758,19 @@ function mapBudget(row: BudgetRow): Budget {
   };
 }
 
+/** Por que uma linha de extrato foi tratada sem virar transação. */
+export type HandledRefReason = "refund" | "transfer";
+
 const FinanceContext = createContext<FinanceContextType | null>(null);
 
 export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const { user, loading: authLoading } = useAuth();
+  const storedOwnNames: unknown = user?.user_metadata?.own_account_names;
+  // Validado: user_metadata é editável pelo próprio usuário, não confiar no formato.
+  const ownAccountNames = useMemo(
+    () => (Array.isArray(storedOwnNames) ? storedOwnNames.filter((n): n is string => typeof n === "string").slice(0, 200) : []),
+    [storedOwnNames],
+  );
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [goals, setGoals] = useState<Goal[]>([]);
@@ -1098,18 +1113,39 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       return handled;
     },
 
-    addHandledRefs: async (refs) => {
+    addHandledRefs: async (refs, reason = "refund") => {
       if (refs.length === 0) return true;
       const user = await requireUser();
       const { error } = await supabase
         .from("import_handled_refs")
-        .upsert([...new Set(refs)].map((ref) => ({ user_id: user.id, ref, reason: "refund" })), { onConflict: "user_id,ref", ignoreDuplicates: true });
+        .upsert([...new Set(refs)].map((ref) => ({ user_id: user.id, ref, reason })), { onConflict: "user_id,ref", ignoreDuplicates: true });
       if (error) {
         if (isMissingTableError(error)) return false;
         console.error("Erro ao marcar linhas de extrato como tratadas:", error);
         throw error;
       }
       return true;
+    },
+
+    ownAccountNames,
+
+    addOwnAccountNames: async (names) => {
+      const next = [...new Set([...ownAccountNames, ...names])];
+      if (next.length === ownAccountNames.length) return;
+      const { error } = await supabase.auth.updateUser({ data: { own_account_names: next } });
+      if (error) {
+        console.error("Erro ao salvar contas próprias:", error);
+        throw error;
+      }
+    },
+
+    removeOwnAccountName: async (name) => {
+      const { error } = await supabase.auth.updateUser({ data: { own_account_names: ownAccountNames.filter((n) => n !== name) } });
+      if (error) {
+        console.error("Erro ao remover conta própria:", error);
+        toast.error("Não foi possível remover. Tente de novo.");
+        throw error;
+      }
     },
 
     // Usa as próprias ações do contexto (value.*): só roda depois de montado.
@@ -1788,6 +1824,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     recurringTransactions,
     cards,
     invoicePayments,
+    ownAccountNames,
   ]);
 
   return (
