@@ -111,6 +111,15 @@ describe("perfil Banco do Brasil", () => {
     expect(transactions.map((t) => t.paymentMethod)).toEqual(["debit", "pix", "pix", null]);
   });
 
+  it("liga o IOF à compra no exterior pelo número do documento", () => {
+    const parsed = profile.parse([
+      ["23/11/2026", "Compra com Cartão", "22/11 21:58 DISCORD* NITROMONTHL", "7791", "-24,99", "Saída"],
+      ["24/11/2026", "IOF-CompraExterior Cartão", "", "7791", "-0,87", "Saída"],
+      ["24/11/2026", "IOF-CompraExterior Cartão", "", "9999", "-0,50", "Saída"],
+    ]).transactions;
+    expect(parsed.map((t) => t.description)).toEqual(["Discord Nitromonthl", "IOF · Discord Nitromonthl", "IOF-CompraExterior Cartão"]);
+  });
+
   it("deixa claro na descrição que é pagamento de fatura", () => {
     const [row] = profile.parse([["02/01/2026", "Pagto Cartão Crédito", "02/01 10:00 OUROCARD VISA", "9", "-80,00", "Saída"]]).transactions;
     expect(row).toMatchObject({ description: "Pagamento de fatura · Ourocard Visa", paymentMethod: null });

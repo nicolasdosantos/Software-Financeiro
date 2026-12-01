@@ -114,9 +114,17 @@ const bancoDoBrasil: StatementProfile = {
     const transactions: ParsedTransaction[] = [];
     let opening: number | null = null;
     let closing: number | null = null;
+    // O IOF de compra no exterior vem numa linha à parte, sem detalhes, mas
+    // com o MESMO número de documento da compra — dá pra dizer de qual compra
+    // ele é (e a categoria acompanha a da compra).
+    const merchantByDocument = new Map<string, string>();
+    for (const [, , details = "", doc = ""] of rows) {
+      const name = cleanMerchantName(details.replace(/^\d{2}\/\d{2}\s+\d{2}:\d{2}\s*/, ""));
+      if (doc.trim() && name) merchantByDocument.set(doc.trim(), name);
+    }
 
     for (const row of rows) {
-      const [rawDate = "", entryType = "", details = "", , rawAmount = ""] = row;
+      const [rawDate = "", entryType = "", details = "", doc = "", rawAmount = ""] = row;
       const postedDate = parseFlexibleDate(rawDate);
       const amount = parseAmount(rawAmount);
       if (!postedDate || Number.isNaN(amount)) continue;
@@ -134,7 +142,9 @@ const bancoDoBrasil: StatementProfile = {
 
       const detailMatch = details.match(/^(\d{2}\/\d{2})\s+\d{2}:\d{2}\s*(.*)$/);
       const date = detailMatch ? resolveDayMonth(detailMatch[1], postedDate) : postedDate;
-      const merchant = cleanMerchantName(detailMatch ? detailMatch[2] : details);
+      let merchant = cleanMerchantName(detailMatch ? detailMatch[2] : details);
+      const linkedPurchase = merchantByDocument.get(doc.trim());
+      if (!merchant && entryKey.startsWith("IOF") && linkedPurchase) merchant = `IOF · ${linkedPurchase}`;
 
       transactions.push({
         date,
