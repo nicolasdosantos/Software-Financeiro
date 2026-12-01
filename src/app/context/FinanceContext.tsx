@@ -3,6 +3,7 @@ import type { PostgrestError, User } from "@supabase/supabase-js";
 import { toast } from "sonner";
 import { supabase } from "../../lib/supabase";
 import { fetchAllPages } from "../../lib/fetchAllPages";
+import { getTransactionIndex, isMonthKey } from "../../lib/financeIndex";
 import { useAuth } from "./AuthContext";
 import type { PaymentMethod } from "../../lib/paymentMethods";
 import { getInvoiceMonthForDate } from "../../lib/cards";
@@ -332,6 +333,12 @@ export interface MonthTotals {
 }
 
 export function getMonthTotals(transactions: Transaction[], month: string): MonthTotals {
+  if (isMonthKey(month)) {
+    const totals = getTransactionIndex(transactions).totalsByMonth.get(month);
+    const income = totals?.income ?? 0;
+    const expense = totals?.expense ?? 0;
+    return { income, expense, balance: income - expense };
+  }
   const monthTransactions = transactions.filter((t) => t.date.startsWith(month));
   const income = monthTransactions
     .filter((t) => t.type === "income")
@@ -349,14 +356,19 @@ export function getMonthTotals(transactions: Transaction[], month: string): Mont
  * corrente selecionado) apareça mesmo assim, ex: getDistinctMonths(txs, [currentMonth]).
  */
 export function getDistinctMonths(transactions: Transaction[], extraMonths: string[] = []): string[] {
-  return [...new Set([
-    ...extraMonths,
-    ...transactions.map((t) => t.date?.slice(0, 7)).filter((m): m is string => Boolean(m)),
-  ])].sort();
+  const months = getTransactionIndex(transactions).months;
+  if (extraMonths.length === 0) return [...months];
+  return [...new Set([...extraMonths, ...months])].sort();
 }
 
 /** Soma de despesas por categoria. Sem `month`, soma o histórico inteiro. */
 export function sumExpensesByCategory(transactions: Transaction[], month?: string): Record<string, number> {
+  if (!month || isMonthKey(month)) {
+    const index = getTransactionIndex(transactions);
+    const source = month ? index.expenseByMonthCategory.get(month) : index.expenseByCategory;
+    // Cópia: quem chama pode alterar o objeto sem estragar o índice.
+    return source ? Object.fromEntries(source) : {};
+  }
   const totals: Record<string, number> = {};
   for (const t of transactions) {
     if (t.type !== "expense") continue;
@@ -368,11 +380,29 @@ export function sumExpensesByCategory(transactions: Transaction[], month?: strin
 
 /** Total gasto em uma categoria específica. Sem `month`, soma o histórico inteiro. */
 export function getCategorySpend(transactions: Transaction[], categoryId: string, month?: string): number {
+  if (!month || isMonthKey(month)) {
+    const index = getTransactionIndex(transactions);
+    const source = month ? index.expenseByMonthCategory.get(month) : index.expenseByCategory;
+    return source?.get(categoryId) || 0;
+  }
   return sumExpensesByCategory(transactions, month)[categoryId] || 0;
 }
 
 /** Saldo acumulado (receitas - despesas) de todas as transações até e incluindo `uptoMonth`. */
 export function getAccumulatedBalance(transactions: Transaction[], uptoMonth: string): number {
+  if (isMonthKey(uptoMonth)) {
+    // Soma mês a mês pelo índice: O(meses), não O(transações).
+    const { months, totalsByMonth } = getTransactionIndex(transactions);
+    let income = 0;
+    let expense = 0;
+    for (const month of months) {
+      if (month > uptoMonth) break;
+      const totals = totalsByMonth.get(month)!;
+      income += totals.income;
+      expense += totals.expense;
+    }
+    return income - expense;
+  }
   const relevant = transactions.filter((t) => (t.date?.slice(0, 7) ?? "") <= uptoMonth);
   const income = relevant.filter((t) => t.type === "income").reduce((sum, t) => sum + t.amount, 0);
   const expense = relevant.filter((t) => t.type === "expense").reduce((sum, t) => sum + t.amount, 0);
