@@ -7,6 +7,7 @@ import { useFinance, formatCurrency, toLocalDate, getTodayDateInput } from "../c
 import type { Goal, Category } from "../context/FinanceContext";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { useOpenAddFromNav } from "../hooks/useOpenAddFromNav";
+import { monthlyContribution } from "../../lib/goals";
 import { Modal } from "./shared/Modal";
 import { ConfirmDeleteDialog } from "./shared/ConfirmDeleteDialog";
 import { EmptyState } from "./shared/EmptyState";
@@ -277,7 +278,7 @@ export function Goals() {
             const pct = Math.min(100, (goal.current / goal.target) * 100);
             const done = pct >= 100;
             const daysLeft = Math.ceil((toLocalDate(goal.deadline).getTime() - Date.now()) / 86400000);
-            const monthlyNeeded = daysLeft > 0 && !done ? (goal.target - goal.current) / (daysLeft / 30) : 0;
+            const monthlyNeeded = done ? 0 : monthlyContribution(goal.target - goal.current, daysLeft);
 
             return (
               <motion.div key={goal.id} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
@@ -336,7 +337,7 @@ export function Goals() {
                   </div>
                   {monthlyNeeded > 0 && (
                     <div>
-                      <p style={{ color: "var(--muted-foreground)", fontSize: "0.7rem" }}>Aporte/mês</p>
+                      <p style={{ color: "var(--muted-foreground)", fontSize: "0.7rem" }}>{daysLeft < 30 ? "Guardar até o prazo" : "Aporte/mês"}</p>
                       <p style={{ color: "var(--foreground)", fontSize: "0.78rem", fontWeight: 500 }}>{formatCurrency(monthlyNeeded)}</p>
                     </div>
                   )}
