@@ -9,6 +9,7 @@ import type { ParsedTransaction, CsvColumnMapping, ParsedCsv } from "../../lib/i
 import { isPaymentMethod, PAYMENT_METHODS } from "../../lib/paymentMethods";
 import { formatInvoiceMonth, getInvoiceMonthForDate } from "../../lib/cards";
 import { readXlsxRows } from "../../lib/xlsxReader";
+import { PdfStatementError, readPdfRows } from "../../lib/pdfReader";
 import { detectStatementProfile, reconciliationGap } from "../../lib/statementProfiles";
 import type { StatementBalances } from "../../lib/statementProfiles";
 import {
@@ -78,10 +79,10 @@ function invoiceOptions(paidAt: string): string[] {
 }
 
 /**
- * Importa um extrato de banco/cartão (XLSX, CSV ou OFX) e transforma em
+ * Importa um extrato de banco/cartão (PDF, XLSX, CSV ou OFX) e transforma em
  * transações reais, em vez de exigir digitar uma por uma. OFX é lido
  * automaticamente; layouts de banco conhecidos (ver statementProfiles, ex:
- * o .xlsx do Banco do Brasil) também, e ainda conferem o saldo inicial e
+ * o .xlsx e o PDF do Banco do Brasil) também, e ainda conferem o saldo inicial e
  * final do extrato. CSV/XLSX de layout desconhecido pede pra confirmar qual
  * coluna é qual (com um palpite já preenchido).
  *
@@ -203,12 +204,15 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
     }
     setFileName(file.name);
 
-    if (/\.xlsx$/i.test(file.name)) {
+    const isPdf = /\.pdf$/i.test(file.name) || file.type === "application/pdf";
+    if (isPdf || /\.xlsx$/i.test(file.name)) {
       let rows: string[][];
       try {
-        rows = readXlsxRows(new Uint8Array(await file.arrayBuffer()));
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        rows = isPdf ? await readPdfRows(bytes) : readXlsxRows(bytes);
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Não consegui ler essa planilha.");
+        if (isPdf && !(err instanceof PdfStatementError)) console.error(err);
+        toast.error(err instanceof Error ? err.message : "Não consegui ler esse arquivo.");
         return;
       }
       const [headers = [], ...dataRows] = rows;
@@ -521,7 +525,7 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
       {step === "upload" && (
         <div className="space-y-4">
           <p style={{ color: "var(--muted-foreground)", fontSize: "0.85rem" }}>
-            Importe um extrato exportado do seu banco ou cartão (XLSX, CSV ou OFX) em vez de digitar cada transação uma por uma.
+            Importe um extrato exportado do seu banco ou cartão (PDF, XLSX, CSV ou OFX) em vez de digitar cada transação uma por uma.
           </p>
           <label
             className="flex flex-col items-center justify-center gap-2 rounded-xl p-8 cursor-pointer"
@@ -529,9 +533,9 @@ export function ImportTransactionsModal({ open, onClose }: ImportTransactionsMod
           >
             <Upload size={22} style={{ color: "var(--muted-foreground)" }} />
             <span style={{ color: "var(--foreground)", fontSize: "0.875rem", fontWeight: 500 }}>
-              {loadingPreview ? "Conferindo com suas transações..." : "Escolher arquivo (.xlsx, .csv ou .ofx)"}
+              {loadingPreview ? "Conferindo com suas transações..." : "Escolher arquivo (.pdf, .xlsx, .csv ou .ofx)"}
             </span>
-            <input ref={fileInputRef} type="file" accept=".xlsx,.csv,.ofx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="hidden" disabled={loadingPreview} onChange={handleFileChange} />
+            <input ref={fileInputRef} type="file" accept=".pdf,.xlsx,.csv,.ofx,application/pdf,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="hidden" disabled={loadingPreview} onChange={handleFileChange} />
           </label>
           <div className="flex justify-end">
             <Button type="button" variant="secondary" onClick={handleClose}>Cancelar</Button>
