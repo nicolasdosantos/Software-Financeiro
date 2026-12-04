@@ -409,7 +409,7 @@ export function Dashboard() {
                     className="rounded-2xl p-4 sm:p-5 relative overflow-hidden"
                     style={{ background: "var(--card)", border: "1px solid var(--border)" }}
                   >
-                    <div className="absolute top-0 right-0 w-24 h-24 rounded-full opacity-20 -translate-y-8 translate-x-8"
+                    <div className="pointer-events-none absolute top-0 right-0 w-24 h-24 rounded-full opacity-20 -translate-y-8 translate-x-8"
                       style={{ background: card.color }} />
                     <div className="flex items-start justify-between mb-3 sm:mb-4">
                       <motion.div whileHover={{ scale: 1.08 }} transition={{ type: "spring", stiffness: 350, damping: 15 }}

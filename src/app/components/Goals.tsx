@@ -285,7 +285,7 @@ export function Goals() {
                 transition={{ delay: i * 0.08 }} whileHover={{ y: -2 }}
                 className="rounded-2xl p-4 sm:p-5 relative overflow-hidden"
                 style={{ background: "var(--card)", border: `1px solid ${done ? goal.color + "40" : "var(--border)"}` }}>
-                <div className="absolute top-0 right-0 w-32 h-32 rounded-full opacity-10 -translate-y-10 translate-x-10"
+                <div className="pointer-events-none absolute top-0 right-0 w-32 h-32 rounded-full opacity-10 -translate-y-10 translate-x-10"
                   style={{ background: goal.color }} />
 
                 <div className="flex items-start justify-between mb-4 gap-2">
